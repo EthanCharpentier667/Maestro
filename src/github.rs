@@ -469,8 +469,15 @@ impl Github {
     /// CI of a commit, from its check runs (GitHub Actions and other check apps).
     /// For failed GitHub Actions jobs, the tail of the job log is attached (best effort).
     pub async fn ci_status(&self, repo: &str, sha: &str) -> Result<Ci> {
-        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"), None).await?;
-        let runs = v["check_runs"].as_array().cloned().unwrap_or_default();
+        let runs = match self.rest(reqwest::Method::GET, &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"), None).await {
+            Ok(v) => v["check_runs"].as_array().cloned().unwrap_or_default(),
+            // Fine-grained tokens cannot read the Checks API (GitHub Apps only):
+            // fall back to the Actions API, which needs the "Actions: read" repository permission.
+            Err(e) if e.to_string().contains("403") => self.actions_jobs(repo, sha).await.map_err(|e2| {
+                anyhow!("cannot read CI: give the token the \"Actions: read\" repository permission ({e2})")
+            })?,
+            Err(e) => return Err(e),
+        };
         if runs.is_empty() {
             return Ok(Ci::None);
         }
@@ -509,6 +516,23 @@ impl Github {
             return Ok(Ci::Blocked(blocked));
         }
         Ok(Ci::Success)
+    }
+
+    /// The GitHub Actions jobs of a commit, shaped like check runs (latest attempt of each workflow run).
+    async fn actions_jobs(&self, repo: &str, sha: &str) -> Result<Vec<Value>> {
+        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/actions/runs?head_sha={sha}&per_page=50"), None).await?;
+        let mut out = vec![];
+        for run in v["workflow_runs"].as_array().cloned().unwrap_or_default() {
+            let Some(id) = run["id"].as_i64() else { continue };
+            let jobs = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/actions/runs/{id}/jobs?per_page=100"), None).await?;
+            for j in jobs["jobs"].as_array().cloned().unwrap_or_default() {
+                out.push(json!({
+                    "id": j["id"], "name": j["name"], "status": j["status"], "conclusion": j["conclusion"],
+                    "html_url": j["html_url"], "app": {"slug": "github-actions"}, "output": {},
+                }));
+            }
+        }
+        Ok(out)
     }
 
     /// GET returning raw text (follows redirects, e.g. Actions job logs).

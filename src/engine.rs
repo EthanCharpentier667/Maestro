@@ -1123,7 +1123,13 @@ async fn check_awaiting(app: &App, gh: &Github, t: &Ticket) {
     let ci = match gh.ci_status(&t.repo, &info.head_sha).await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("#{}: CI status: {e:#}", t.number);
+            // shown once on the ticket (and as a notice), not on every sync
+            let note = format!("CI unreadable: {}", e.to_string().chars().take(300).collect::<String>());
+            if t.note.as_deref() != Some(note.as_str()) {
+                let _ = app.db.set_field(t.id, "note", &note);
+                app.notice("warn", format!("#{} {note}", t.number));
+                app.emit_ticket(t.id);
+            }
             return;
         }
     };
