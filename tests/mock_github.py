@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal in-memory GitHub mock (GraphQL Projects V2 + REST repos/issues/labels/PRs) for end-to-end tests.
 Run: python3 tests/mock_github.py 8787   then MAESTRO_GITHUB_API=http://127.0.0.1:8787"""
-import json, re, sys, urllib.parse
+import json, os, re, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OPTS = [("o1", "Backlog"), ("o2", "Todo"), ("o3", "In Progress"), ("o4", "In Review"), ("o5", "Done")]
@@ -15,6 +15,20 @@ repos_created = []
 projects_created = []
 linked = []   # repositories linked to the project
 n_issue = [0]; n_pr = [100]
+# CI on PR heads: FAKE_CI=pass (default) | fail | fail-once (first head red, later pushes green) | none.
+# Each head sha reports "in_progress" on its first check, then completes.
+FAKE_CI = os.environ.get("FAKE_CI", "pass")
+ci_seen = set()
+
+def check_runs(sha):
+    if FAKE_CI == "none": return []
+    pr, rev = sha.removeprefix("sha").split("-"); rev = int(rev)
+    if sha not in ci_seen:
+        ci_seen.add(sha); return [{"id": 9000 + rev, "name": "build", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}]
+    red = FAKE_CI == "fail" or (FAKE_CI == "fail-once" and rev == 1)
+    return [{"id": 9000 + rev, "name": "build", "status": "completed", "conclusion": "failure" if red else "success", "html_url": f"http://x/runs/{rev}",
+             "app": {"slug": "github-actions"}, "output": {"title": "Build failed" if red else "ok", "summary": "", "text": ""}},
+            {"id": 8000 + rev, "name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "other"}, "output": {}}]
 
 def issue_json(i):
     return {"number": i["number"], "title": i["title"], "body": i["body"], "node_id": i["node_id"], "html_url": f"http://x/issues/{i['number']}",
@@ -56,9 +70,18 @@ class H(BaseHTTPRequestHandler):
         if m: return self.send([{"user": {"login": c["by"]}, "body": c["body"]} for c in comments if c["n"] == int(m[1])])
         if p == f"/repos/{REPO}/pulls":
             head = self.path.split("head=")[-1].split(":")[-1] if "head=" in self.path else None
-            return self.send([{"number": k, "html_url": f"http://x/pull/{k}"} for k, v in pulls.items() if v["head"] == head and v["state"] == "open"])
+            found = [k for k, v in pulls.items() if v["head"] == head and v["state"] == "open"]
+            for k in found: pulls[k]["rev"] += 1   # Maestro looks the PR up after every push
+            return self.send([{"number": k, "html_url": f"http://x/pull/{k}"} for k in found])
         m = re.match(rf"/repos/{REPO}/pulls/(\d+)$", p)
-        if m: v = pulls[int(m[1])]; return self.send({"merged": v["merged"], "state": v["state"], "mergeable": v.get("mergeable")})
+        if m: k = int(m[1]); v = pulls[k]; return self.send({"merged": v["merged"], "state": v["state"], "mergeable": v.get("mergeable", True), "head": {"sha": f"sha{k}-{v['rev']}"}})
+        m = re.match(rf"/repos/{REPO}/commits/([^/]+)/check-runs", p)
+        if m: r = check_runs(m[1]); return self.send({"total_count": len(r), "check_runs": r})
+        m = re.match(rf"/repos/{REPO}/actions/jobs/(\d+)/logs", p)
+        if m:
+            data = b"step 1 ok\nerror: tests/dash.luau:12: expected cooldown 2.0, got 0\n"
+            self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(data))); self.end_headers()
+            return self.wfile.write(data)
         self.send({"message": "nf"}, 404)
 
     def do_PATCH(self):
@@ -104,7 +127,7 @@ class H(BaseHTTPRequestHandler):
         if m: comments.append({"n": int(m[1]), "by": "maestro", "body": b["body"]}); return self.send({}, 201)
         if p == f"/repos/{REPO}/pulls":
             n_pr[0] += 1; closes = int(re.search(r"Closes #(\d+)", b["body"])[1])
-            pulls[n_pr[0]] = dict(head=b["head"], base=b["base"], title=b["title"], state="open", merged=False, closes=closes)
+            pulls[n_pr[0]] = dict(head=b["head"], base=b["base"], title=b["title"], state="open", merged=False, closes=closes, rev=1)
             return self.send({"number": n_pr[0], "html_url": f"http://x/pull/{n_pr[0]}"}, 201)
         self.send({}, 404)
 

@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chat_id);
 "#;
 
-const TICKET_COLS: &str = "id,item_id,issue_node_id,repo,number,title,body,url,labels,gh_status,gh_state,state,agent,parent,branch,pr_number,pr_url,attempts,review_rounds,feedback,note,cost_usd,updated_at,helpers";
+const TICKET_COLS: &str = "id,item_id,issue_node_id,repo,number,title,body,url,labels,gh_status,gh_state,state,agent,parent,branch,pr_number,pr_url,attempts,review_rounds,feedback,note,cost_usd,updated_at,helpers,ci_status,ci_rounds";
 
 fn row_ticket(r: &Row) -> rusqlite::Result<Ticket> {
     let labels: String = r.get(8)?;
@@ -114,6 +114,8 @@ fn row_ticket(r: &Row) -> rusqlite::Result<Ticket> {
         cost_usd: r.get(21)?,
         updated_at: r.get(22)?,
         helpers: serde_json::from_str(&r.get::<_, String>(23)?).unwrap_or_default(),
+        ci_status: r.get(24)?,
+        ci_rounds: r.get(25)?,
         deps: vec![],
     })
 }
@@ -163,6 +165,8 @@ impl Db {
         // migrations (ignore "duplicate column" on already-migrated DBs)
         let _ = conn.execute("ALTER TABLE tickets ADD COLUMN helpers TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE tickets ADD COLUMN project TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tickets ADD COLUMN ci_status TEXT", []);
+        let _ = conn.execute("ALTER TABLE tickets ADD COLUMN ci_rounds INTEGER NOT NULL DEFAULT 0", []);
         // Crash recovery: anything left "running" is retried.
         conn.execute("UPDATE runs SET status='interrupted', finished_at=?1 WHERE status='running'", [now()])?;
         conn.execute("UPDATE tickets SET state='ready' WHERE state='running'", [])?;
@@ -391,7 +395,7 @@ impl Db {
     /// Generic patch helper: `field` must be a known column.
     pub fn set_field<T: rusqlite::ToSql>(&self, id: i64, field: &str, v: T) -> Result<()> {
         const OK: &[&str] = &[
-            "agent", "helpers", "parent", "branch", "pr_number", "pr_url", "attempts", "review_rounds", "feedback", "note", "gh_status", "labels",
+            "agent", "helpers", "parent", "branch", "pr_number", "pr_url", "attempts", "review_rounds", "feedback", "note", "gh_status", "labels", "ci_status", "ci_rounds",
         ];
         anyhow::ensure!(OK.contains(&field), "bad field");
         let c = self.conn.lock();

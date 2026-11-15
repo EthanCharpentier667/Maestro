@@ -12,7 +12,7 @@ use crate::app::{App, AppRef};
 use crate::claude::{self, Request};
 use crate::db::SyncedItem;
 use crate::git;
-use crate::github::Github;
+use crate::github::{Ci, CiJob, Github};
 use crate::model::*;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -304,36 +304,8 @@ pub async fn sync_once(app: &AppRef) -> Result<usize> {
             let why = if s.repo_mode() { format!("labelled '{}'", s.trigger_label) } else { format!("moved to '{}'", s.col_trigger) };
             app.transition(t.id, State::Triage, &why);
         }
-        if t.state == State::AwaitingMerge {
-            if let Some(pr) = t.pr_number {
-                match gh.pr_state(&t.repo, pr).await {
-                    Ok((st, _)) if st == "merged" => {
-                        app.transition(t.id, State::Done, "PR merged");
-                        set_gh_status(app, &gh, &t, &s.col_done).await;
-                        git::cleanup(app, &t).await;
-                    }
-                    Ok((st, _)) if st == "closed" => {
-                        app.transition(t.id, State::NeedsHuman, "PR closed without merge");
-                    }
-                    // Another PR landed and now conflicts with this one: back to the agent.
-                    Ok((_, Some(false))) if !app.busy.lock().contains(&t.id) => {
-                        let base = base_branch(app, &gh, &t.repo).await;
-                        let fb = conflict_feedback(&base, &format!("refs/maestro/base/{base}"), &[]);
-                        if t.review_rounds >= s.max_review_rounds {
-                            if t.note.as_deref() != Some("PR has merge conflicts") {
-                                let _ = app.db.set_field(t.id, "note", "PR has merge conflicts");
-                                app.transition(t.id, State::NeedsHuman, "merge conflicts, review rounds exhausted");
-                            }
-                        } else {
-                            let _ = app.db.set_field(t.id, "review_rounds", t.review_rounds + 1);
-                            let _ = app.db.set_field(t.id, "feedback", &fb);
-                            app.transition(t.id, State::Ready, "merge conflict with base, back to the agent");
-                            gh_comment(app, &gh, &t, &format!("🔀 **Maestro** — the PR conflicts with `{base}`, sending it back to `{}` to resolve.", t.agent.as_deref().unwrap_or("the agent"))).await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if t.state == State::AwaitingMerge && !app.busy.lock().contains(&t.id) {
+            check_awaiting(app, &gh, &t).await;
         }
     }
     let _ = fresh;
@@ -844,7 +816,7 @@ async fn work(app: &AppRef, id: i64) -> Result<()> {
             .map(|d| format!("- #{} {} ({})", d.number, d.title, d.state.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        let feedback = t.feedback.clone().map(|f| format!("\n## ⚠️ Reviewer feedback to address (round {})\n{f}\n", t.review_rounds)).unwrap_or_default();
+        let feedback = t.feedback.clone().map(|f| format!("\n## ⚠️ Feedback to address (review round {}, CI round {})\n{f}\n", t.review_rounds, t.ci_rounds)).unwrap_or_default();
         let prompt = format!(
             "You are working on GitHub issue {}#{} on branch `{}` (your own clone of the repository, base `{}`; the latest base is fetched at `{}`).\n\n# {}\n\n{}\n{}{}\n## Dependencies\n{}\n\n## Discussion\n{}\n{}\n\
              ## Instructions\n- Implement the ticket completely in this repository. Follow existing conventions.\n\
@@ -897,6 +869,7 @@ async fn work(app: &AppRef, id: i64) -> Result<()> {
         app.db.set_field(id, "pr_number", pr)?;
         app.db.set_field(id, "pr_url", &pr_url)?;
         app.db.set_field(id, "feedback", Option::<String>::None)?;
+        app.db.set_field(id, "ci_status", Option::<String>::None)?;
         let t = app.db.ticket(id).context("ticket gone")?;
         set_gh_status(app, &gh, &t, &s.col_review).await;
 
@@ -1102,22 +1075,138 @@ fn finish(app: &App, ticket: i64, run_id: i64, out: &claude::Outcome) {
     }
 }
 
-async fn maybe_merge(app: &App, gh: &Github, id: i64) -> Result<()> {
+/// No check runs this long after the PR reached awaiting-merge: the repository has no CI.
+const CI_GRACE_SECS: i64 = 180;
+
+/// A ticket awaiting merge: follow its PR (merged, closed, conflicting) and the CI of its
+/// head commit. Green CI + auto-merge + mergeable → merge. Red CI → the failing jobs go
+/// back to the agent as feedback, on the same branch, up to `max_attempts` times.
+async fn check_awaiting(app: &App, gh: &Github, t: &Ticket) {
     let s = app.db.settings();
-    if !s.auto_merge {
-        return Ok(());
+    let Some(pr) = t.pr_number else { return };
+    let info = match gh.pr_state(&t.repo, pr).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("#{}: PR state: {e:#}", t.number);
+            return;
+        }
+    };
+    match info.state.as_str() {
+        "merged" => {
+            app.transition(t.id, State::Done, "PR merged");
+            set_gh_status(app, gh, t, &s.col_done).await;
+            git::cleanup(app, t).await;
+            return;
+        }
+        "closed" => {
+            app.transition(t.id, State::NeedsHuman, "PR closed without merge");
+            return;
+        }
+        _ => {}
     }
-    let t = app.db.ticket(id).context("ticket gone")?;
-    if let Some(pr) = t.pr_number {
-        match gh.merge_pr(&t.repo, pr).await {
-            Ok(_) => {
-                app.transition(id, State::Done, "auto-merged");
-                set_gh_status(app, gh, &t, &s.col_done).await;
-                git::cleanup(app, &t).await;
+    // Another PR landed and now conflicts with this one: back to the agent.
+    if info.mergeable == Some(false) {
+        let base = base_branch(app, gh, &t.repo).await;
+        let fb = conflict_feedback(&base, &format!("refs/maestro/base/{base}"), &[]);
+        if t.review_rounds >= s.max_review_rounds {
+            let _ = app.db.set_field(t.id, "note", "PR has merge conflicts");
+            app.transition(t.id, State::NeedsHuman, "merge conflicts, review rounds exhausted");
+        } else {
+            let _ = app.db.set_field(t.id, "review_rounds", t.review_rounds + 1);
+            let _ = app.db.set_field(t.id, "feedback", &fb);
+            app.transition(t.id, State::Ready, "merge conflict with base, back to the agent");
+            gh_comment(app, gh, t, &format!("🔀 **Maestro** — the PR conflicts with `{base}`, sending it back to `{}` to resolve.", t.agent.as_deref().unwrap_or("the agent"))).await;
+        }
+        return;
+    }
+
+    let ci = match gh.ci_status(&t.repo, &info.head_sha).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("#{}: CI status: {e:#}", t.number);
+            return;
+        }
+    };
+    let label = ci.label();
+    if t.ci_status.as_deref() != Some(label.as_str()) {
+        let _ = app.db.set_field(t.id, "ci_status", &label);
+        app.emit_ticket(t.id);
+    }
+    let agent = t.agent.as_deref().unwrap_or("the agent");
+    match ci {
+        Ci::Pending => {}
+        Ci::None if awaiting_secs(app, t) < CI_GRACE_SECS => {} // CI may not have started yet
+        Ci::Success | Ci::None => {
+            if !s.auto_merge || info.mergeable != Some(true) {
+                return; // auto-merge off, or GitHub still computing mergeability
             }
-            Err(e) => app.notice("warn", format!("#{} auto-merge failed: {e}", t.number)),
+            match gh.merge_pr(&t.repo, pr).await {
+                Ok(_) => {
+                    app.transition(t.id, State::Done, "CI green, auto-merged");
+                    set_gh_status(app, gh, t, &s.col_done).await;
+                    git::cleanup(app, t).await;
+                }
+                Err(e) => {
+                    let note = format!("auto-merge failed: {}", e.to_string().chars().take(300).collect::<String>());
+                    if t.note.as_deref() != Some(note.as_str()) {
+                        let _ = app.db.set_field(t.id, "note", &note);
+                        app.notice("warn", format!("#{} {note}", t.number));
+                        app.emit_ticket(t.id);
+                    }
+                }
+            }
+        }
+        Ci::Failure(jobs) => {
+            let names = jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>().join(", ");
+            if t.ci_rounds >= s.max_attempts {
+                let _ = app.db.set_field(t.id, "note", format!("CI still failing after {} fixes: {names}", t.ci_rounds));
+                app.transition(t.id, State::NeedsHuman, "CI failing, attempts exhausted");
+                gh_comment(app, gh, t, &format!("🔴 **Maestro** — CI is still red after {} attempts by `{agent}` ({names}). A human needs to look.", t.ci_rounds)).await;
+                return;
+            }
+            let _ = app.db.set_field(t.id, "ci_rounds", t.ci_rounds + 1);
+            let _ = app.db.set_field(t.id, "feedback", ci_feedback(&info.head_sha, &jobs));
+            app.transition(t.id, State::Ready, &format!("CI failed ({names}), back to the agent"));
+            gh_comment(app, gh, t, &format!("🔴 **Maestro** — CI failed on the PR ({names}), sending it back to `{agent}` (attempt {}/{}).", t.ci_rounds + 1, s.max_attempts)).await;
+        }
+        Ci::Blocked(jobs) => {
+            let note = format!("CI not green: {}", jobs.join(", "));
+            if t.note.as_deref() != Some(note.as_str()) {
+                let _ = app.db.set_field(t.id, "note", &note);
+                app.emit_ticket(t.id);
+            }
         }
     }
+}
+
+/// Seconds since the ticket last entered awaiting_merge.
+fn awaiting_secs(app: &App, t: &Ticket) -> i64 {
+    app.db
+        .transitions(t.id)
+        .iter()
+        .rev()
+        .find(|x| x["to"] == State::AwaitingMerge.as_str())
+        .and_then(|x| chrono::DateTime::parse_from_rfc3339(x["ts"].as_str()?).ok())
+        .map(|ts| (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_seconds())
+        .unwrap_or(i64::MAX)
+}
+
+fn ci_feedback(sha: &str, jobs: &[CiJob]) -> String {
+    let mut f = format!(
+        "CI failed on the PR (commit `{}`). Reproduce locally when you can, fix the cause (not the test), build/test, and commit.\n",
+        &sha[..sha.len().min(10)]
+    );
+    for j in jobs {
+        f.push_str(&format!("\n### ❌ {} ({}) {}\n```\n{}\n```\n", j.name, j.conclusion, j.url, if j.output.trim().is_empty() { "(no output)" } else { j.output.trim() }));
+    }
+    f
+}
+
+/// Right after a PR reaches awaiting-merge: CI has usually not started, so this mostly
+/// records the CI state; the sync loop merges (or sends back) once checks complete.
+async fn maybe_merge(app: &App, gh: &Github, id: i64) -> Result<()> {
+    let t = app.db.ticket(id).context("ticket gone")?;
+    check_awaiting(app, gh, &t).await;
     Ok(())
 }
 
@@ -1141,6 +1230,7 @@ pub async fn action(app: &AppRef, id: i64, action: &str, body: &Value) -> Result
         }
         "retry" => {
             app.db.set_field(id, "attempts", 0)?;
+            app.db.set_field(id, "ci_rounds", 0)?;
             app.db.set_field(id, "note", Option::<String>::None)?;
             anyhow::ensure!(t.agent.is_some(), "assign an agent first");
             app.db.set_state(id, t.state, State::Ready, "human: retry")?;
@@ -1161,6 +1251,7 @@ pub async fn action(app: &AppRef, id: i64, action: &str, body: &Value) -> Result
         "reset" => {
             cancel_runs(app, id);
             app.db.set_field(id, "attempts", 0)?;
+            app.db.set_field(id, "ci_rounds", 0)?;
             app.db.set_field(id, "review_rounds", 0)?;
             app.transition(id, State::Backlog, "reset by user");
             // otherwise the trigger label / column would pick it up again at the next sync
@@ -1199,6 +1290,7 @@ pub async fn action(app: &AppRef, id: i64, action: &str, body: &Value) -> Result
             let gh = app.github().await?;
             gh.set_issue_state(&t.repo, t.number, "open", "reopened").await?;
             app.db.set_field(id, "attempts", 0)?;
+            app.db.set_field(id, "ci_rounds", 0)?;
             app.db.set_field(id, "review_rounds", 0)?;
             app.db.set_state(id, t.state, State::Backlog, "reopened from Maestro")?;
             clear_gh_status(app, &gh, &t).await;
@@ -1229,6 +1321,14 @@ fn cancel_runs(app: &App, ticket: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ci_feedback_lists_failed_jobs() {
+        let jobs = vec![CiJob { name: "build".into(), conclusion: "failure".into(), url: "http://x/runs/1".into(), output: "error: dash.luau:12".into() }];
+        let f = ci_feedback("0123456789abcdef", &jobs);
+        assert!(f.contains("commit `0123456789`"));
+        assert!(f.contains("❌ build (failure) http://x/runs/1"));
+        assert!(f.contains("error: dash.luau:12"));
+    }
     #[test]
     fn parses_deps() {
         let b = "Do X\nDepends on #12, #14 and acme/lib#3\nRelated #99";

@@ -455,15 +455,78 @@ impl Github {
         Ok((pr["number"].as_i64().unwrap_or(0), pr["html_url"].as_str().unwrap_or_default().into()))
     }
 
-    /// ("open" | "merged" | "closed", mergeable). `mergeable` is None while GitHub computes it.
-    pub async fn pr_state(&self, repo: &str, number: i64) -> Result<(String, Option<bool>)> {
+    /// State, mergeability and head commit of a PR. `mergeable` is None while GitHub computes it.
+    pub async fn pr_state(&self, repo: &str, number: i64) -> Result<PrInfo> {
         let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/pulls/{number}"), None).await?;
         let state = if v["merged"].as_bool().unwrap_or(false) {
             "merged".into()
         } else {
             v["state"].as_str().unwrap_or("open").into()
         };
-        Ok((state, v["mergeable"].as_bool()))
+        Ok(PrInfo { state, mergeable: v["mergeable"].as_bool(), head_sha: v["head"]["sha"].as_str().unwrap_or_default().to_string() })
+    }
+
+    /// CI of a commit, from its check runs (GitHub Actions and other check apps).
+    /// For failed GitHub Actions jobs, the tail of the job log is attached (best effort).
+    pub async fn ci_status(&self, repo: &str, sha: &str) -> Result<Ci> {
+        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100"), None).await?;
+        let runs = v["check_runs"].as_array().cloned().unwrap_or_default();
+        if runs.is_empty() {
+            return Ok(Ci::None);
+        }
+        if runs.iter().any(|r| r["status"].as_str() != Some("completed")) {
+            return Ok(Ci::Pending);
+        }
+        let conclusion = |r: &Value| r["conclusion"].as_str().unwrap_or("").to_string();
+        let mut failed = vec![];
+        for r in runs.iter().filter(|r| matches!(conclusion(r).as_str(), "failure" | "timed_out" | "startup_failure")) {
+            let mut output = [r["output"]["title"].as_str(), r["output"]["summary"].as_str(), r["output"]["text"].as_str()]
+                .into_iter()
+                .flatten()
+                .filter(|x| !x.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if r["app"]["slug"].as_str() == Some("github-actions") {
+                if let Some(id) = r["id"].as_i64() {
+                    if let Ok(log) = self.text(&format!("/repos/{repo}/actions/jobs/{id}/logs")).await {
+                        output.push_str("\n\n--- log (tail) ---\n");
+                        output.push_str(&tail(&log, 120, 8000));
+                    }
+                }
+            }
+            failed.push(CiJob { name: r["name"].as_str().unwrap_or("?").into(), conclusion: conclusion(r), url: r["html_url"].as_str().unwrap_or_default().into(), output });
+        }
+        if !failed.is_empty() {
+            return Ok(Ci::Failure(failed));
+        }
+        // cancelled / action_required / stale: not green, but nothing for an agent to fix
+        let blocked: Vec<String> = runs
+            .iter()
+            .filter(|r| !matches!(conclusion(r).as_str(), "success" | "neutral" | "skipped"))
+            .map(|r| format!("{} ({})", r["name"].as_str().unwrap_or("?"), conclusion(r)))
+            .collect();
+        if !blocked.is_empty() {
+            return Ok(Ci::Blocked(blocked));
+        }
+        Ok(Ci::Success)
+    }
+
+    /// GET returning raw text (follows redirects, e.g. Actions job logs).
+    async fn text(&self, path: &str) -> Result<String> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.api))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("GitHub {path} → {status}");
+        }
+        Ok(text)
     }
 
     pub async fn merge_pr(&self, repo: &str, number: i64) -> Result<()> {
@@ -473,5 +536,66 @@ impl Github {
 
     pub async fn review_comment(&self, repo: &str, pr: i64, body: &str) -> Result<()> {
         self.comment(repo, pr, body).await
+    }
+}
+
+pub struct PrInfo {
+    /// "open" | "merged" | "closed"
+    pub state: String,
+    pub mergeable: Option<bool>,
+    pub head_sha: String,
+}
+
+pub struct CiJob {
+    pub name: String,
+    pub conclusion: String,
+    pub url: String,
+    pub output: String,
+}
+
+pub enum Ci {
+    /// No check runs on the commit (no CI, or CI not started yet).
+    None,
+    Pending,
+    Success,
+    Failure(Vec<CiJob>),
+    /// Completed but neither green nor failed (cancelled, action_required, stale).
+    Blocked(Vec<String>),
+}
+
+impl Ci {
+    /// Short form stored on the ticket (`ci_status`).
+    pub fn label(&self) -> String {
+        match self {
+            Ci::None => "none".into(),
+            Ci::Pending => "pending".into(),
+            Ci::Success => "success".into(),
+            Ci::Failure(j) => format!("failure: {}", j.iter().map(|j| j.name.as_str()).collect::<Vec<_>>().join(", ")),
+            Ci::Blocked(j) => format!("blocked: {}", j.join(", ")),
+        }
+    }
+}
+
+/// Last `lines` lines of `s`, at most `max` bytes (cut on a char boundary).
+fn tail(s: &str, lines: usize, max: usize) -> String {
+    let v: Vec<&str> = s.lines().collect();
+    let t = v[v.len().saturating_sub(lines)..].join("\n");
+    if t.len() <= max {
+        return t;
+    }
+    let mut i = t.len() - max;
+    while !t.is_char_boundary(i) {
+        i += 1;
+    }
+    format!("…{}", &t[i..])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tail_keeps_last_lines_and_bytes() {
+        assert_eq!(super::tail("a\nb\nc", 2, 100), "b\nc");
+        let t = super::tail(&"é".repeat(50), 1, 11);
+        assert!(t.starts_with('…') && t.len() <= 11 + '…'.len_utf8());
     }
 }

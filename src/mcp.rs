@@ -276,7 +276,7 @@ fn admin_tools() -> Value {
     json!([
       {"name": "maestro_status", "description": "Overview of Maestro right now: active project and source, engine on/off, ticket counts per state, tickets needing a human (with their note), running agents, recent failures, last sync, cost.",
        "inputSchema": {"type": "object", "properties": {}}},
-      {"name": "ticket_details", "description": "Everything about one ticket: body, state, assignee, helpers, dependencies (with their state), PR, note, reviewer feedback, state history and runs.",
+      {"name": "ticket_details", "description": "Everything about one ticket: body, state, assignee, helpers, dependencies (with their state), PR, CI status of the PR head (ci_status: success, failure: <jobs>, pending, none, blocked: <jobs>) and CI fix rounds, note, reviewer/CI feedback, state history and runs.",
        "inputSchema": {"type": "object", "properties": {"number": num, "repo": repo}, "required": ["number"]}},
       {"name": "ticket_action", "description": "Drive a ticket through the state machine. start (queue a backlog ticket), retriage (orchestrator decides again), retry (re-run its agent), pause, resume, cancel (stop the current run), reset (back to backlog), assign (needs agent), helpers (needs helpers), deps (needs depends_on), close (needs comment, optional reason completed|not_planned), reopen, merge (squash-merge its PR).",
        "inputSchema": {"type": "object", "properties": {"number": num, "repo": repo,
@@ -374,7 +374,7 @@ async fn admin_call(app: &AppRef, c: &Caller, name: &str, args: &Value) -> Resul
         "ticket_details" => {
             let t = find(app, c, args)?;
             let deps: Vec<Value> = t.deps.iter().filter_map(|d| app.db.ticket(*d)).map(|d| json!({"number": d.number, "repo": d.repo, "title": d.title, "state": d.state})).collect();
-            Ok(json!({"ticket": t, "dependencies": deps, "transitions": app.db.transitions(t.id),
+            Ok(json!({"ci_status": t.ci_status, "ci_rounds": t.ci_rounds, "ticket": t, "dependencies": deps, "transitions": app.db.transitions(t.id),
                 "runs": app.db.runs(Some(t.id), 20).iter().map(|r| run_brief(r, app)).collect::<Vec<_>>()}))
         }
         "ticket_action" => {

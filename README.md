@@ -112,6 +112,10 @@ ready -> running -> reviewing <-> running -> awaiting_merge -> done
   (read-only) is told about any conflict; a conflicting branch is never approved. Feedback (and conflicts) go back to
   the worker, which fixes them on the same branch (`git merge refs/maestro/base/<base>`, resolve, commit).
 - **awaiting_merge**: merge on GitHub, with the "Merge PR" button, or enable auto-merge. A merged PR or closed issue moves the ticket to `done`.
+  Each sync reads the check runs of the PR head commit (`ci_status` on the ticket): while CI runs nothing happens;
+  green CI (or no CI after 3 minutes) with auto-merge on and a mergeable PR is merged; red CI sends the failing jobs
+  (name, output, tail of the Actions log) back to the agent as feedback on the same branch, up to *attempts per
+  ticket* times, then the ticket goes to `needs_human`.
   If GitHub reports that the PR now conflicts with the base (another PR landed), the ticket goes back to the agent.
   Conflict fixes count as review rounds.
 - **needs_human**: the agent failed, produced no changes, or the orchestrator needs an answer. Use "Retriage" or "Retry agent".
@@ -299,7 +303,8 @@ MAESTRO_GITHUB_API=http://127.0.0.1:8787 MAESTRO_GIT_BASE=file:///tmp/mtest/remo
 In Settings, set the Claude binary to `tests/fake_claude.sh` and any token, then add the repository `me/game` (repo
 mode) or the board owner `me`, number `1` (project mode). The fake CLI also answers Assistant messages by calling
 the admin tools ("create repo" in the message creates a repository and a mirror board). Run Maestro with
-`FAKE_CONFLICT=1` to exercise the merge-conflict loop on "Main menu".
+`FAKE_CONFLICT=1` to exercise the merge-conflict loop on "Main menu". Start the mock with `FAKE_CI=fail-once` (or
+`fail`, `none`; default `pass`) to exercise the CI loop.
 
 ## License
 

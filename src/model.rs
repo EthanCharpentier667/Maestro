@@ -97,7 +97,8 @@ pub const TRANSITIONS: &[(State, State, &str)] = &[
     (State::Reviewing, State::Running, "changes requested"),
     (State::Reviewing, State::NeedsHuman, "review failed"),
     (State::AwaitingMerge, State::Done, "PR merged / issue closed"),
-    (State::AwaitingMerge, State::Ready, "merge conflict, back to the agent"),
+    (State::AwaitingMerge, State::Ready, "merge conflict or red CI, back to the agent"),
+    (State::AwaitingMerge, State::NeedsHuman, "PR closed / CI or conflicts not fixed"),
     (State::NeedsHuman, State::Triage, "human: retriage"),
     (State::NeedsHuman, State::Ready, "human: retry"),
     (State::Paused, State::Triage, "resume"),
@@ -140,6 +141,11 @@ pub struct Ticket {
     pub review_rounds: i64,
     pub feedback: Option<String>,
     pub note: Option<String>,
+    /// CI of the PR head commit, refreshed by the sync while awaiting merge:
+    /// "success" | "failure: <jobs>" | "pending" | "none" | "blocked: <jobs>".
+    pub ci_status: Option<String>,
+    /// Times a red CI sent the ticket back to its agent (capped by max_attempts).
+    pub ci_rounds: i64,
     pub cost_usd: f64,
     pub deps: Vec<i64>,
     pub updated_at: String,

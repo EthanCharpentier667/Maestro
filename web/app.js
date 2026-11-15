@@ -333,6 +333,7 @@ function ticketCard(t) {
     h('div', { class: 'meta' }, assignees(t),
       t.deps.length ? h('span', { class: 'pill', title: 'open / total dependencies', style: openDeps ? null : 'color:var(--ok)' }, icon('link'), openDeps, '/', t.deps.length) : null,
       t.pr_url ? h('a', { class: 'pill', href: t.pr_url, target: '_blank', rel: 'noopener', onclick: e => e.stopPropagation() }, icon('pr'), '#', t.pr_number) : null,
+      ciPill(t),
       t.cost_usd ? h('span', { class: 'pill mono' }, money(t.cost_usd)) : null,
       t.gh_status ? h('span', { class: 'pill', title: 'GitHub column' }, icon('board'), t.gh_status) : null),
     t.note && t.state === 'needs_human' ? h('div', { class: 'note' }, t.note.slice(0, 220)) : null);
@@ -425,6 +426,7 @@ async function openTicket(id, refresh = false) {
     h('div', { class: 'dw-head' }, icon('issue', 'sm'), h('span', { class: 'crumb' }, `${t.repo}#${t.number}`), stateBadge(t.state), h('span', { class: 'grow' }),
       h('a', { class: 'btn sm', href: t.url, target: '_blank', rel: 'noopener' }, icon('github', 'sm'), lbl('Issue')),
       t.pr_url ? h('a', { class: 'btn sm', href: t.pr_url, target: '_blank', rel: 'noopener' }, icon('pr', 'sm'), `#${t.pr_number}`) : null,
+      ciPill(t),
       h('button', { class: 'icon-btn sm', type: 'button', title: 'Close (Esc)', onclick: closeDrawer }, icon('x'))),
     h('div', { class: 'dw-body' },
       h('h2', {}, t.title),
@@ -779,6 +781,15 @@ function agentEditor() {
         h('p', {}, h('code', {}, 'labels'), ': GitHub labels routed to this cell.'),
         h('p', {}, 'Agents available: ', workersList().map(a => h('code', { style: 'margin:2px' }, a.name))),
       ] : [h('h3', {}, 'Skill'), h('p', {}, 'Standard Claude Code SKILL.md: front-matter ', h('code', {}, 'name'), ' + ', h('code', {}, 'description'), ' (tells Claude when to load it), then instructions. Attach it to agents via their ', h('code', {}, 'skills'), ' list.')])));
+}
+
+// CI of the PR head commit (refreshed by the sync while awaiting merge)
+function ciPill(t) {
+  const c = t.ci_status; if (!c || !t.pr_url || c === 'none') return null;
+  const kind = c.split(':')[0];
+  const color = { success: 'var(--ok)', failure: 'var(--err)', pending: 'var(--warn)', blocked: 'var(--warn)' }[kind] || 'var(--tx)';
+  const text = { success: 'CI ✓', failure: 'CI ✗', pending: 'CI …', blocked: 'CI !' }[kind] || 'CI';
+  return h('span', { class: 'pill', title: `CI: ${c}${t.ci_rounds ? ` · ${t.ci_rounds} fix round(s)` : ''}`, style: `color:${color}` }, text);
 }
 
 // Pick the project's repository and link it to the GitHub project.
