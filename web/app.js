@@ -179,7 +179,7 @@ function stateBadge(s) { return h('span', { class: 'badge', style: `--c:${sc(s)}
 async function load() {
   const d = await api('/api/state');
   S.tickets = new Map(d.tickets.map(t => [t.id, t]));
-  S.agents = d.agents; S.cells = d.cells || []; S.skills = d.skills; S.settings = d.settings; S.project = d.project; S.projects = d.projects || []; S.activeProject = d.active_project || ''; S.stats = d.stats;
+  S.agents = d.agents; S.cells = d.cells || []; S.triggers = d.triggers || []; S.skills = d.skills; S.settings = d.settings; S.project = d.project; S.projects = d.projects || []; S.activeProject = d.active_project || ''; S.stats = d.stats;
   S.source = d.source || S.source; S.assistant = d.assistant || {}; S.chatBusy = (d.assistant && d.assistant.busy) || S.chatBusy;
   S.envSecrets = d.env_secrets || []; S.mcp = d.mcp; S.sm = d.statemachine; S.runs = d.runs; S.busy = d.busy; S.lastSync = d.last_sync; S.claudeVersion = d.claude_version;
   renderChrome(); render();
@@ -213,7 +213,7 @@ function scheduleRender() { if (rt) return; rt = setTimeout(() => { rt = null; r
 // ───────── chrome (sidebar, top bar)
 const NAV = [
   ['Workspace', [['assistant', 'chat', 'Assistant'], ['board', 'board', 'Board'], ['graph', 'graph', 'Graph'], ['machine', 'machine', 'State machine'], ['planner', 'planner', 'Planner']]],
-  ['Manage', [['agents', 'agents', 'Agents, cells, skills'], ['runs', 'runs', 'Runs & logs'], ['settings', 'settings', 'Settings']]],
+  ['Manage', [['agents', 'agents', 'Agents, cells, triggers, skills'], ['runs', 'runs', 'Runs & logs'], ['settings', 'settings', 'Settings']]],
 ];
 const VIEW_TITLE = Object.fromEntries(NAV.flatMap(([, items]) => items.map(([v, , l]) => [v, l])));
 
@@ -684,6 +684,36 @@ effort: ''
 
 You are a … Describe expertise, rules and conventions here.
 `;
+const TRIGGER_TEMPLATE = `---
+name: my-trigger
+description: What this trigger reacts to
+enabled: true
+on: repo_push
+repo: owner/engine
+branch: main
+paths:
+  - docs/**
+debounce: 15m
+target_repo: owner/game
+assignee: gamedev
+helpers: []
+title: "[Engine] Adopt {{range}}"
+---
+
+The engine changed between {{from}} and {{to}} ({{compare_url}}).
+
+## Commits
+{{commits}}
+
+## Files
+{{files}}
+
+## Diff
+{{diff}}
+
+## What to do
+...
+`;
 const CELL_TEMPLATE = `---
 name: new-cell
 description: What this group of agents is good at (used by the orchestrator for routing).
@@ -732,6 +762,15 @@ function viewAgents() {
       h('div', { class: 'muted small' }, c.mode === 'pipeline' ? `Order: ${[c.lead, ...c.members].filter(Boolean).join(' → ')}` : `${c.lead} delegates to ${c.members.join(', ') || 'nobody'}`),
       foot(st)); }))
       : h('div', { class: 'card empty' }, icon('cell'), h('b', {}, 'No cells yet'), 'A cell groups agents that work together on the same ticket.'),
+    h('div', { class: 'sec-h' }, h('h2', {}, 'Triggers'), h('span', { class: 'count' }, (S.triggers || []).length),
+      btn('plus', 'New trigger', { class: 'btn sm', onclick: () => { S.editing = { kind: 'trigger', name: null, raw: TRIGGER_TEMPLATE }; render(); } })),
+    (S.triggers || []).length ? h('div', { class: 'agents' }, S.triggers.map(t => h('div', { class: 'acard', tabindex: 0, style: `--ac:${t.enabled ? 'var(--warn)' : 'var(--mut, #7c8799)'}`, onclick: () => editTrigger(t.name), onkeydown: e => { if (e.key === 'Enter') editTrigger(t.name); } },
+      h('div', { class: 'row' }, h('span', { class: 'avatar' }, icon('bolt')), h('div', { style: 'min-width:0' }, h('h3', {}, t.name), h('div', { class: 'muted small mono' }, `${t.repo}@${t.branch || 'default'}`)),
+        h('span', { class: 'pill', style: 'margin-left:auto' }, t.enabled ? t.on : 'disabled')),
+      h('p', {}, t.description),
+      h('div', { class: 'tags' }, (t.paths || []).slice(0, 4).map(g => h('span', { class: 'pill mono' }, g)), (t.paths || []).length > 4 ? h('span', { class: 'pill' }, `+${t.paths.length - 4}`) : null),
+      h('div', { class: 'foot' }, h('span', {}, '→ ', h('span', { class: 'mono' }, t.target_repo || 'project repo')), t.assignee ? agentChip(t.assignee) : null, h('span', { class: 'muted' }, `debounce ${t.debounce}`)))))
+      : h('div', { class: 'card empty' }, icon('bolt'), h('b', {}, 'No triggers yet'), 'A trigger creates a ticket on its own when a watched branch changes (e.g. the engine updates its Luau API → the game adopts it).'),
     h('div', { class: 'sec-h' }, h('h2', {}, 'Skills'), h('span', { class: 'count' }, S.skills.length), btn('plus', 'New skill', { class: 'btn sm', onclick: newSkill })),
     h('div', { class: 'agents' }, S.skills.map(s => { const users = S.agents.filter(a => a.skills.includes(s.name)); return h('div', { class: 'acard', tabindex: 0, style: '--ac:var(--acc)', onclick: () => editSkill(s.name), onkeydown: e => { if (e.key === 'Enter') editSkill(s.name); } },
       h('div', { class: 'row' }, h('span', { class: 'avatar' }, icon('skill')), h('h3', {}, s.name)), h('p', {}, s.description),
@@ -739,27 +778,29 @@ function viewAgents() {
 }
 async function editAgent(name) { const list = await api('/api/agents'); const x = list.find(v => v.agent.name === name); S.editing = { kind: 'agent', name, raw: x.raw }; render(); }
 async function editCell(name) { const list = await api('/api/cells'); const x = list.find(v => v.cell.name === name); S.editing = { kind: 'cell', name, raw: x.raw }; render(); }
+async function editTrigger(name) { const list = await api('/api/triggers'); const x = list.find(v => v.trigger.name === name); S.editing = { kind: 'trigger', name, raw: x.raw }; render(); }
 async function editSkill(name) { const list = await api('/api/skills'); const x = list.find(v => v.name === name); S.editing = { kind: 'skill', name, raw: x.content }; render(); }
 function agentEditor() {
-  const e = S.editing, isAgent = e.kind === 'agent', isCell = e.kind === 'cell';
+  const e = S.editing, isAgent = e.kind === 'agent', isCell = e.kind === 'cell', isTrigger = e.kind === 'trigger';
+  const coll = isAgent ? 'agents' : isCell ? 'cells' : isTrigger ? 'triggers' : 'skills';
   const ta = h('textarea', { spellcheck: 'false', oninput: ev => e.raw = ev.target.value }, e.raw);
   const save = () => act(async () => {
-    if (isAgent || isCell) {
+    if (isAgent || isCell || isTrigger) {
       const nm = (e.raw.match(/^name:\s*(.+)$/m) || [])[1]?.trim().replace(/^['"]|['"]$/g, '');
       if (!nm) throw new Error('front-matter needs a name');
-      await api(`/api/${isCell ? 'cells' : 'agents'}/${encodeURIComponent(e.name || nm)}`, { method: 'PUT', body: { raw: e.raw } });
+      await api(`/api/${coll}/${encodeURIComponent(e.name || nm)}`, { method: 'PUT', body: { raw: e.raw } });
     } else await api(`/api/skills/${encodeURIComponent(e.name)}`, { method: 'PUT', body: { content: e.raw } });
     S.editing = null; await load();
   }, 'Saved');
   const del = async () => {
     if (!await confirmDialog(`This permanently deletes the ${e.kind} “${e.name}”.`, { title: `Delete ${e.kind}?`, ok: 'Delete', danger: true })) return;
-    act(async () => { await api(`/api/${isAgent ? 'agents' : isCell ? 'cells' : 'skills'}/${encodeURIComponent(e.name)}`, { method: 'DELETE' }); S.editing = null; await load(); }, 'Deleted');
+    act(async () => { await api(`/api/${coll}/${encodeURIComponent(e.name)}`, { method: 'DELETE' }); S.editing = null; await load(); }, 'Deleted');
   };
-  const kindLabel = isAgent ? 'Agent' : isCell ? 'Cell' : 'Skill';
+  const kindLabel = isAgent ? 'Agent' : isCell ? 'Cell' : isTrigger ? 'Trigger' : 'Skill';
   return h('div', {},
     h('div', { class: 'page-h' },
       h('div', {}, h('div', { class: 'muted small', style: 'display:flex;align-items:center;gap:6px' },
-        h('a', { href: '#agents', onclick: ev => { ev.preventDefault(); S.editing = null; render(); } }, 'Agents, cells, skills'), '/', kindLabel),
+        h('a', { href: '#agents', onclick: ev => { ev.preventDefault(); S.editing = null; render(); } }, 'Agents, cells, triggers, skills'), '/', kindLabel),
         h('h2', {}, e.name && !e.isNew ? e.name : e.isNew ? e.name : `New ${e.kind}`)),
       h('div', { class: 'row-btns' }, e.name && !e.isNew ? btn('trash', 'Delete', { class: 'btn danger', onclick: del }) : null,
         h('button', { class: 'btn ghost', type: 'button', onclick: () => { S.editing = null; render(); } }, 'Cancel'), btn('check', 'Save', { class: 'btn primary', onclick: save }))),
@@ -780,6 +821,15 @@ function agentEditor() {
         h('p', {}, h('code', {}, 'mode: pipeline'), ': lead, then each member in order, one session each, on the same branch. Each step gets the previous summaries.'),
         h('p', {}, h('code', {}, 'labels'), ': GitHub labels routed to this cell.'),
         h('p', {}, 'Agents available: ', workersList().map(a => h('code', { style: 'margin:2px' }, a.name))),
+      ] : isTrigger ? [
+        h('h3', {}, 'Trigger'),
+        h('p', {}, 'Creates a ticket on its own. ', h('code', {}, 'on: repo_push'), ': every sync, Maestro compares the head of ', h('code', {}, 'branch'), ' on ', h('code', {}, 'repo'), ' with the last commit it handled (no webhook, no tokens spent).'),
+        h('p', {}, h('code', {}, 'paths'), ': globs (', h('code', {}, '*'), ' within a folder, ', h('code', {}, '**'), ' across folders). A change touching none of them is ignored. Empty = any file.'),
+        h('p', {}, h('code', {}, 'debounce'), ': wait until the branch has been quiet this long (', h('code', {}, '90s'), ', ', h('code', {}, '15m'), ', ', h('code', {}, '1h'), ') so several merges make one ticket.'),
+        h('p', {}, h('code', {}, 'target_repo'), ' / ', h('code', {}, 'assignee'), ' / ', h('code', {}, 'helpers'), ': where the ticket is created and who works on it. It only fires while ', h('code', {}, 'target_repo'), ' belongs to the active project.'),
+        h('p', {}, 'The body is the ticket template: ', ['repo', 'branch', 'from', 'to', 'range', 'compare_url', 'commits', 'files', 'diff'].map(v => h('code', { style: 'margin:2px' }, `{{${v}}}`))),
+        h('p', {}, 'While the ticket has not started, newer changes are added to it as comments. If the agent changes nothing, the ticket is closed as not planned.'),
+        h('p', {}, 'The first sync only records the current head: history is not replayed.'),
       ] : [h('h3', {}, 'Skill'), h('p', {}, 'Standard Claude Code SKILL.md: front-matter ', h('code', {}, 'name'), ' + ', h('code', {}, 'description'), ' (tells Claude when to load it), then instructions. Attach it to agents via their ', h('code', {}, 'skills'), ' list.')])));
 }
 

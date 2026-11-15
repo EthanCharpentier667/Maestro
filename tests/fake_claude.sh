@@ -68,6 +68,10 @@ PY
       D=$(mktemp -d); git clone -q "$(git remote get-url origin)" "$D/c" && (cd "$D/c" && echo "other version" > shared.txt && git add shared.txt && git -c user.name=o -c user.email=o@x commit -qm other && git push -q origin HEAD:main) && touch /tmp/mtest/conflict_pushed
     fi
   fi
+  # FAKE_NOOP_TRIGGER=1: tickets created by a trigger need no change (exercise the "nothing to do" exit)
+  if [ -n "$FAKE_NOOP_TRIGGER" ] && [[ "$PROMPT" == *"maestro-trigger:"* ]]; then
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"Nothing in the game uses the changed API.","num_turns":2,"total_cost_usd":0.01}'; exit 0
+  fi
   F="work_$(date +%s%N).txt"; echo "done by agent" > "$F"; git add "$F" >/dev/null 2>&1; git commit -qm "feat: work" >/dev/null 2>&1
   emit '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"'"$F"'"}}]}}'
   OUT=null; RESULT="Implemented the ticket, wrote $F"

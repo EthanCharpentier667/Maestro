@@ -18,6 +18,8 @@ n_issue = [0]; n_pr = [100]
 # CI on PR heads: FAKE_CI=pass (default) | fail | fail-once (first head red, later pushes green) | none.
 # Each head sha reports "in_progress" on its first check, then completes.
 FAKE_CI = os.environ.get("FAKE_CI", "pass")
+# A second repository, me/engine, for triggers: POST /engine/push {"msg", "files"} adds a commit on main.
+engine_commits = [{"sha": "c00abcdef0123", "msg": "init", "files": []}]
 ci_seen = set()
 
 def check_runs(sha):
@@ -55,7 +57,16 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path.split("?")[0]
-        if p == "/state": return self.send({"issues": issues, "items": items, "pulls": pulls, "comments": comments, "labels_created": labels_created, "repos_created": repos_created, "projects_created": projects_created, "linked": linked})
+        if p == "/repos/me/engine": return self.send({"default_branch": "main", "full_name": "me/engine"})
+        if p == "/repos/me/engine/commits/main": return self.send({"sha": engine_commits[-1]["sha"]})
+        m = re.match(r"/repos/me/engine/compare/(\w+)\.\.\.(\w+)$", p)
+        if m:
+            shas = [c["sha"] for c in engine_commits]
+            if m[1] not in shas or m[2] not in shas: return self.send({"message": "Not Found"}, 404)
+            sel = engine_commits[shas.index(m[1]) + 1: shas.index(m[2]) + 1]
+            files = {f: f"@@ -1 +1 @@\n-old\n+new in {c['sha']}" for c in sel for f in c["files"]}
+            return self.send({"commits": [{"sha": c["sha"], "commit": {"message": c["msg"]}} for c in sel], "files": [{"filename": f, "patch": v} for f, v in files.items()]})
+        if p == "/state": return self.send({"issues": issues, "items": items, "pulls": pulls, "comments": comments, "labels_created": labels_created, "repos_created": repos_created, "projects_created": projects_created, "linked": linked, "engine": engine_commits})
         if p == f"/repos/{REPO}": return self.send({"default_branch": "main", "full_name": REPO, "node_id": "R_1", "private": True, "has_issues": True, "permissions": {"push": True}})
         if p == "/user/repos": return self.send([{"full_name": REPO, "archived": False}, {"full_name": "me/engine", "archived": False}])
         if p == f"/repos/{REPO}/issues":
@@ -107,6 +118,9 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = self.path; b = self.body()
+        if p == "/engine/push":
+            engine_commits.append({"sha": f"c{len(engine_commits):02d}abcdef0123", "msg": b.get("msg", "change"), "files": b.get("files", [])})
+            return self.send({"sha": engine_commits[-1]["sha"]})
         if p == "/graphql": return self.graphql(b["query"], b.get("variables") or {})
         if p == f"/repos/{REPO}/issues":
             n = add_issue(b["title"], b["body"], None, b.get("labels", []))

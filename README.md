@@ -193,6 +193,23 @@ Instructions for the lead (delegate) or for every step (pipeline).
 Default cells: `gameplay-squad` (delegate), `feature-pipeline` (gamedesign then gamedev) and `engine-feature`
 (engine then docs).
 
+### Triggers
+
+A trigger starts work on its own by creating a ticket, which then goes through the normal pipeline (agent, PR, CI,
+merge). Triggers are markdown files in `maestro-data/triggers/` (edit them in "Agents, cells, triggers, skills").
+
+`on: repo_push` watches a branch of a repository: every sync, Maestro compares its head with the last commit it
+handled (one REST call, no webhook needed and no tokens spent). When the branch has been quiet for `debounce` and the
+change touches `paths` (globs, `**` spans folders), a ticket is created on `target_repo` for `assignee`, from the
+markdown body used as a template (`{{commits}}`, `{{files}}`, `{{diff}}`, `{{compare_url}}`, `{{range}}`, ...). While
+that ticket has not started, newer changes are added to it as comments. If the agent changes nothing, the ticket is
+closed as not planned. The first sync only records the current head; a trigger fires only while `target_repo`
+belongs to the active project.
+
+The default `engine-luau-update` watches the engine's Luau-facing surface (manual, scripting docs, `src/aylo/luau`,
+`src/aylo/scripting`, plugin `*Calls.*` and `*Forms.luau`, example games) and asks `gamedev` to bring the game up to
+date: fix breaking changes, and replace workarounds (e.g. a `ctx.call` that became a setup form) with the new API.
+
 ### Tickets and the MCP server
 
 Maestro talks to GitHub directly (REST for repositories, issues, labels and pull requests; GraphQL for boards). From the UI you can
@@ -277,10 +294,12 @@ src/
   api.rs       HTTP API, SSE, embedded UI
   mcp.rs       MCP server (ticket tools, assistant admin tools)
   chat.rs      assistant conversations (resumed Claude Code sessions)
+  triggers.rs  triggers: watch a branch, create a ticket when given paths change
 web/           index.html, app.js, style.css (plain JS, no build step)
 agents/        default agents (copied to maestro-data on first start)
 cells/         default cells
 skills/        default skills
+triggers/      default triggers
 tests/         GitHub mock and fake `claude` CLI for end-to-end tests
 ```
 

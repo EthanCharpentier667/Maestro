@@ -553,6 +553,30 @@ impl Github {
         Ok(text)
     }
 
+    /// Head commit sha of a branch.
+    pub async fn branch_head(&self, repo: &str, branch: &str) -> Result<String> {
+        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/commits/{branch}"), None).await?;
+        v["sha"].as_str().map(String::from).ok_or_else(|| anyhow!("no sha for {repo}@{branch}"))
+    }
+
+    /// Compare two commits: (commits as (sha, first line), files as (path, patch)).
+    pub async fn compare(&self, repo: &str, from: &str, to: &str) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
+        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/compare/{from}...{to}?per_page=250"), None).await?;
+        let commits = v["commits"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| (c["sha"].as_str().unwrap_or("").to_string(), c["commit"]["message"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let files = v["files"]
+            .as_array()
+            .map(|a| a.iter().map(|f| (f["filename"].as_str().unwrap_or("").to_string(), f["patch"].as_str().unwrap_or("").to_string())).collect())
+            .unwrap_or_default();
+        Ok((commits, files))
+    }
+
     pub async fn merge_pr(&self, repo: &str, number: i64) -> Result<()> {
         self.rest(reqwest::Method::PUT, &format!("/repos/{repo}/pulls/{number}/merge"), Some(json!({"merge_method": "squash"}))).await?;
         Ok(())

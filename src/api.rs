@@ -1,6 +1,6 @@
 //! HTTP API + SSE + embedded web UI.
 
-use crate::agents::{parse_agent, parse_cell, render_agent, render_cell};
+use crate::agents::{parse_agent, parse_cell, parse_trigger, render_agent, render_cell, render_trigger};
 use crate::app::AppRef;
 use crate::model::*;
 use crate::{chat, claude, engine, projects};
@@ -66,6 +66,8 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/agents/{name}", put(put_agent).delete(del_agent))
         .route("/api/cells", get(cells))
         .route("/api/cells/{name}", put(put_cell).delete(del_cell))
+        .route("/api/triggers", get(triggers))
+        .route("/api/triggers/{name}", put(put_trigger).delete(del_trigger))
         .route("/api/skills", get(skills))
         .route("/api/skills/{name}", put(put_skill).delete(del_skill))
         .route("/api/plan", post(plan))
@@ -95,6 +97,7 @@ async fn state(AxState(app): AxState<AppRef>) -> R {
         "tickets": app.db.tickets(),
         "agents": app.lib.agents(),
         "cells": app.lib.cells(),
+        "triggers": app.lib.triggers(),
         "skills": app.lib.skills().iter().map(|s| json!({"name": s.name, "description": s.description})).collect::<Vec<_>>(),
         "settings": s.redacted(),
         "env_secrets": Settings::env_secrets(),
@@ -273,6 +276,23 @@ async fn put_cell(AxState(app): AxState<AppRef>, Path(name): Path<String>, Json(
 
 async fn del_cell(AxState(app): AxState<AppRef>, Path(name): Path<String>) -> R {
     app.lib.delete_cell(&name)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn triggers(AxState(app): AxState<AppRef>) -> R {
+    let v: Vec<Value> = app.lib.triggers().iter().map(|t| json!({"trigger": t, "raw": render_trigger(t)})).collect();
+    Ok(Json(json!(v)))
+}
+
+async fn put_trigger(AxState(app): AxState<AppRef>, Path(name): Path<String>, Json(b): Json<Value>) -> R {
+    let raw = b["raw"].as_str().ok_or_else(|| anyhow::anyhow!("missing raw"))?;
+    let t = parse_trigger(raw)?;
+    app.lib.save_trigger(&t, Some(&name))?;
+    Ok(Json(json!(t)))
+}
+
+async fn del_trigger(AxState(app): AxState<AppRef>, Path(name): Path<String>) -> R {
+    app.lib.delete_trigger(&name)?;
     Ok(Json(json!({"ok": true})))
 }
 

@@ -320,10 +320,10 @@ fn admin_tools() -> Value {
       {"name": "github_create_project", "description": "Create a GitHub Project V2 board ready for Maestro (Status columns Todo / In Progress / In Review / Done), link repositories to it, and optionally attach it: mirror (board of the active repo-mode project) or switch (a new board-driven Maestro project).",
        "inputSchema": {"type": "object", "properties": {"owner": {"type": "string", "description": "user or organization login"}, "title": {"type": "string"},
           "link_repos": strs, "attach": {"type": "string", "enum": ["mirror", "switch", "none"]}}, "required": ["owner", "title"]}},
-      {"name": "get_definition", "description": "Read the raw markdown of an agent, a cell or a skill (front-matter + instructions). Without name: list all with descriptions.",
-       "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["agent", "cell", "skill"]}, "name": {"type": "string"}}, "required": ["kind"]}},
-      {"name": "save_definition", "description": "Create or replace an agent, a cell or a skill (full raw markdown with front-matter). Agents and cells are validated; read the current one first and keep what you do not mean to change.",
-       "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["agent", "cell", "skill"]}, "name": {"type": "string"}, "content": {"type": "string"}}, "required": ["kind", "name", "content"]}}
+      {"name": "get_definition", "description": "Read the raw markdown of an agent, a cell, a skill or a trigger (front-matter + instructions; a trigger creates a ticket when a watched repo branch changes on given paths). Without name: list all with descriptions.",
+       "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["agent", "cell", "skill", "trigger"]}, "name": {"type": "string"}}, "required": ["kind"]}},
+      {"name": "save_definition", "description": "Create or replace an agent, a cell, a skill or a trigger (full raw markdown with front-matter). Agents, cells and triggers are validated; read the current one first and keep what you do not mean to change.",
+       "inputSchema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["agent", "cell", "skill", "trigger"]}, "name": {"type": "string"}, "content": {"type": "string"}}, "required": ["kind", "name", "content"]}}
     ])
 }
 
@@ -540,12 +540,14 @@ async fn admin_call(app: &AppRef, c: &Caller, name: &str, args: &Value) -> Resul
                 return Ok(match kind {
                     "agent" => json!(app.lib.agents().iter().map(|a| json!({"name": a.meta.name, "role": a.meta.role, "description": a.meta.description, "skills": a.meta.skills, "labels": a.meta.labels})).collect::<Vec<_>>()),
                     "cell" => json!(app.lib.cells().iter().map(|x| json!({"name": x.meta.name, "mode": x.meta.mode, "lead": x.meta.lead, "members": x.meta.members, "description": x.meta.description})).collect::<Vec<_>>()),
+                    "trigger" => json!(app.lib.triggers().iter().map(|x| json!({"name": x.meta.name, "enabled": x.meta.enabled, "on": x.meta.on, "repo": x.meta.repo, "branch": x.meta.branch, "target_repo": x.meta.target_repo, "assignee": x.meta.assignee, "description": x.meta.description})).collect::<Vec<_>>()),
                     _ => json!(app.lib.skills().iter().map(|s| json!({"name": s.name, "description": s.description})).collect::<Vec<_>>()),
                 });
             }
             let raw = match kind {
                 "agent" => app.lib.agent(name).map(|a| crate::agents::render_agent(&a)),
                 "cell" => app.lib.cell(name).map(|x| crate::agents::render_cell(&x)),
+                "trigger" => app.lib.trigger(name).map(|x| crate::agents::render_trigger(&x)),
                 _ => app.lib.skills().into_iter().find(|s| s.name == name).map(|s| s.content),
             };
             Ok(json!({"kind": kind, "name": name, "content": raw.ok_or_else(|| anyhow!("{kind} '{name}' not found"))?}))
@@ -564,8 +566,12 @@ async fn admin_call(app: &AppRef, c: &Caller, name: &str, args: &Value) -> Resul
                     let x = crate::agents::parse_cell(content)?;
                     app.lib.save_cell(&x, Some(name))?;
                 }
+                "trigger" => {
+                    let x = crate::agents::parse_trigger(content)?;
+                    app.lib.save_trigger(&x, Some(name))?;
+                }
                 "skill" => app.lib.save_skill(name, content)?,
-                _ => bail!("kind must be agent, cell or skill"),
+                _ => bail!("kind must be agent, cell, skill or trigger"),
             }
             app.notice("info", format!("{} saved the {kind} '{name}'", c.agent));
             Ok(json!({"ok": true}))

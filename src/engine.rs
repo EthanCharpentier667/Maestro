@@ -308,6 +308,7 @@ pub async fn sync_once(app: &AppRef) -> Result<usize> {
             check_awaiting(app, &gh, &t).await;
         }
     }
+    crate::triggers::run(app, &gh).await;
     let _ = fresh;
     *app.last_sync.lock() = Some((crate::db::now(), None));
     app.wake.notify_one();
@@ -850,6 +851,12 @@ async fn work(app: &AppRef, id: i64) -> Result<()> {
         }
 
         let commits = git::finalize(app, &ws, &format!("{} (#{})\n\nMaestro agent: {agent_name}", t.title, t.number)).await?;
+        if commits == 0 && crate::triggers::is_trigger_ticket(&t) {
+            // a trigger ticket the agent found nothing to do for: close it, no human needed
+            let msg = format!("🎼 **Maestro** — `{agent_name}` found nothing to change for this update:\n\n{}", out.text);
+            close_ticket(app, &gh, id, "not_planned", Some(&msg)).await?;
+            return Ok(());
+        }
         if commits == 0 {
             app.db.set_field(id, "note", "Agent produced no changes")?;
             app.transition(id, State::NeedsHuman, "no changes produced");

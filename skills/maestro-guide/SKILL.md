@@ -77,8 +77,15 @@ owner/repo#3"). A ticket never starts before its dependencies are Done.
 | `reviewer` | reviews every PR |
 
 Cells: `feature-pipeline` (gamedesign -> gamedev), `gameplay-squad` (gamedev leads gamedesign, engine, docs),
-`engine-feature` (engine -> docs). Agents, cells and skills are markdown files the user can edit in "Agents, cells,
-skills" (or you via `get_definition` / `save_definition`).
+`engine-feature` (engine -> docs). Agents, cells, triggers and skills are markdown files the user can edit in "Agents,
+cells, triggers, skills" (or you via `get_definition` / `save_definition`, kind `trigger` for triggers).
+
+**Triggers** create tickets on their own. `on: repo_push`: each sync compares the head of `branch` on `repo` with the
+last commit handled; once quiet for `debounce`, if the change touches `paths`, a ticket is created on `target_repo` for
+`assignee` from the body template (`{{commits}}`, `{{files}}`, `{{diff}}`, `{{range}}`, `{{compare_url}}`). Newer
+changes go to that ticket as comments while it has not started; an agent that changes nothing closes it as not planned.
+Default: `engine-luau-update` (engine Luau API changed -> `gamedev` updates the game). To react to something new
+("when X changes, have Y do Z"), write a trigger rather than asking an agent to remember.
 
 ## 5. Tools agents get (MCP `maestro`)
 

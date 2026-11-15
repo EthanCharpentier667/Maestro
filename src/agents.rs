@@ -68,6 +68,61 @@ pub struct Team {
     pub instructions: String,
 }
 
+/// A trigger starts work on its own when something happens, by creating a ticket.
+///  - `on: repo_push`: the head of `branch` on `repo` moved and the change touches `paths`
+///    (detected by the sync, no webhook needed). One ticket covers every commit since the
+///    last one handled; while it has not started, newer commits are added as comments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriggerMeta {
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    /// repo_push
+    pub on: String,
+    /// Watched repository (owner/name).
+    pub repo: String,
+    /// Watched branch (empty = the repository's default branch).
+    pub branch: String,
+    /// Globs (`*` within a path segment, `**` across segments); empty = any file.
+    pub paths: Vec<String>,
+    /// Wait until the branch has been quiet this long, to batch several merges ("15m", "1h", "90s").
+    pub debounce: String,
+    /// Repository the ticket is created on (empty = the project's default repository).
+    pub target_repo: String,
+    pub assignee: String,
+    pub helpers: Vec<String>,
+    /// Ticket title; same {{variables}} as the body.
+    pub title: String,
+}
+
+impl Default for TriggerMeta {
+    fn default() -> Self {
+        TriggerMeta {
+            name: String::new(),
+            description: String::new(),
+            enabled: true,
+            on: "repo_push".into(),
+            repo: String::new(),
+            branch: String::new(),
+            paths: vec![],
+            debounce: "15m".into(),
+            target_repo: String::new(),
+            assignee: String::new(),
+            helpers: vec![],
+            title: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Trigger {
+    #[serde(flatten)]
+    pub meta: TriggerMeta,
+    /// Ticket body template: {{repo}} {{branch}} {{from}} {{to}} {{range}} {{compare_url}} {{commits}} {{files}} {{diff}}.
+    pub prompt: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
@@ -91,6 +146,7 @@ const DEFAULT_CELLS: &[(&str, &str)] = &[
     ("feature-pipeline", include_str!("../cells/feature-pipeline.md")),
     ("engine-feature", include_str!("../cells/engine-feature.md")),
 ];
+const DEFAULT_TRIGGERS: &[(&str, &str)] = &[("engine-luau-update", include_str!("../triggers/engine-luau-update.md"))];
 const DEFAULT_SKILLS: &[(&str, &str)] = &[
     ("commit-conventions", include_str!("../skills/commit-conventions/SKILL.md")),
     ("code-review", include_str!("../skills/code-review/SKILL.md")),
@@ -156,6 +212,67 @@ pub fn parse_cell(src: &str) -> Result<Cell> {
         bail!("a cell needs a `lead` and/or `members`");
     }
     Ok(Cell { meta, prompt: body })
+}
+
+pub fn parse_trigger(src: &str) -> Result<Trigger> {
+    let (fm, body) = split_frontmatter(src);
+    let meta: TriggerMeta = serde_yaml::from_str(&fm).context("invalid front-matter")?;
+    if !valid_name(&meta.name) {
+        bail!("trigger `name` must be [a-zA-Z0-9_-]+");
+    }
+    if meta.on != "repo_push" {
+        bail!("trigger `on` must be `repo_push` (got `{}`)", meta.on);
+    }
+    if !meta.repo.contains('/') {
+        bail!("trigger `repo` must be owner/name");
+    }
+    if parse_duration(&meta.debounce).is_none() {
+        bail!("trigger `debounce` must look like 90s, 15m or 1h");
+    }
+    if body.trim().is_empty() {
+        bail!("the trigger body (ticket template) is empty");
+    }
+    Ok(Trigger { meta, prompt: body })
+}
+
+pub fn render_trigger(t: &Trigger) -> String {
+    let fm = serde_yaml::to_string(&t.meta).unwrap_or_default();
+    format!("---\n{}---\n\n{}\n", fm, t.prompt.trim())
+}
+
+/// "90s" | "15m" | "1h" | "0" -> seconds.
+pub fn parse_duration(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() || s == "0" {
+        return Some(0);
+    }
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: i64 = n.parse().ok()?;
+    Some(n * match unit.trim() {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return None,
+    })
+}
+
+/// Glob match on a repository path: `*` stays within a segment, `**` spans segments.
+pub fn glob_match(pat: &str, path: &str) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some(b'*') if p.get(1) == Some(&b'*') => {
+                let rest = if p.get(2) == Some(&b'/') { &p[3..] } else { &p[2..] };
+                if rest.is_empty() {
+                    return true; // trailing `**`: everything below
+                }
+                (0..=s.len()).any(|i| (i == 0 || s[i - 1] == b'/') && go(rest, &s[i..])) || go(rest, s)
+            }
+            Some(b'*') => (0..=s.len()).take_while(|&i| i == 0 || s[i - 1] != b'/').any(|i| go(&p[1..], &s[i..])),
+            Some(c) => s.first() == Some(c) && go(&p[1..], &s[1..]),
+        }
+    }
+    go(pat.as_bytes(), path.as_bytes())
 }
 
 pub fn render_cell(c: &Cell) -> String {
@@ -230,6 +347,9 @@ impl Library {
         for (n, c) in DEFAULT_SKILLS {
             seed(format!("skills/{n}"), self.skills_dir().join(n).join("SKILL.md"), c)?;
         }
+        for (n, c) in DEFAULT_TRIGGERS {
+            seed(format!("triggers/{n}"), self.triggers_dir().join(format!("{n}.md")), c)?;
+        }
         if done.len() != before {
             std::fs::write(rec, serde_json::to_string_pretty(&done)?)?;
         }
@@ -244,6 +364,50 @@ impl Library {
     }
     pub fn cells_dir(&self) -> PathBuf {
         self.root.join("cells")
+    }
+
+    pub fn triggers_dir(&self) -> PathBuf {
+        self.root.join("triggers")
+    }
+
+    pub fn triggers(&self) -> Vec<Trigger> {
+        let mut v: Vec<Trigger> = std::fs::read_dir(self.triggers_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().map(|x| x == "md").unwrap_or(false))
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .filter_map(|s| parse_trigger(&s).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        v
+    }
+
+    pub fn trigger(&self, name: &str) -> Option<Trigger> {
+        self.triggers().into_iter().find(|t| t.meta.name == name)
+    }
+
+    pub fn save_trigger(&self, t: &Trigger, old_name: Option<&str>) -> Result<()> {
+        if !t.meta.assignee.is_empty() && !self.is_assignable(&t.meta.assignee) {
+            bail!("unknown agent or cell '{}'", t.meta.assignee);
+        }
+        if let Some(o) = old_name {
+            if o != t.meta.name && valid_name(o) {
+                let _ = std::fs::remove_file(self.triggers_dir().join(format!("{o}.md")));
+            }
+        }
+        std::fs::create_dir_all(self.triggers_dir())?;
+        std::fs::write(self.triggers_dir().join(format!("{}.md", t.meta.name)), render_trigger(t))?;
+        Ok(())
+    }
+
+    pub fn delete_trigger(&self, name: &str) -> Result<()> {
+        if !valid_name(name) {
+            bail!("invalid name");
+        }
+        std::fs::remove_file(self.triggers_dir().join(format!("{name}.md")))?;
+        Ok(())
     }
 
     pub fn cells(&self) -> Vec<Cell> {

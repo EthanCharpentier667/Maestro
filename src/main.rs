@@ -16,6 +16,7 @@ mod mcp;
 mod github;
 mod model;
 mod projects;
+mod triggers;
 
 use app::App;
 use parking_lot::Mutex;
