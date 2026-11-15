@@ -781,11 +781,34 @@ function agentEditor() {
       ] : [h('h3', {}, 'Skill'), h('p', {}, 'Standard Claude Code SKILL.md: front-matter ', h('code', {}, 'name'), ' + ', h('code', {}, 'description'), ' (tells Claude when to load it), then instructions. Attach it to agents via their ', h('code', {}, 'skills'), ' list.')])));
 }
 
+// Pick the project's repository and link it to the GitHub project.
+function repoLinker(s) {
+  const linked = S.project?.repos || [];
+  const isLinked = r => linked.some(x => x.toLowerCase() === (r || '').toLowerCase());
+  const st = h('small', {});
+  const paint = () => {
+    const r = (s.repository || '').trim();
+    st.textContent = !r ? '⚠ No repository: the engine cannot start until one is linked.' : isLinked(r) ? '✓ Linked to the project on GitHub.' : 'Not linked to the project yet: click "Link".';
+  };
+  const choices = [...linked, ...repoChoices().filter(r => !isLinked(r))];
+  const input = h('input', { list: 'proj-repos', value: s.repository || '', placeholder: 'owner/repo', oninput: e => { s.repository = e.target.value; paint(); } });
+  paint();
+  return h('label', { class: 'f' }, h('span', {}, 'GitHub repository'),
+    h('div', { style: 'display:flex;gap:8px' }, input,
+      h('button', { class: 'btn sm', type: 'button', onclick: ev => { ev.preventDefault(); act(async () => {
+        const r = await api('/api/projects/repository', { method: 'POST', body: { repo: s.repository } });
+        s.repository = r.repository; S.settings.repository = r.repository; if (r.project) S.project = r.project; paint(); renderChrome();
+      }, 'Repository linked'); } }, 'Link')),
+    h('datalist', { id: 'proj-repos' }, choices.map(r => h('option', { value: r }))), st);
+}
+
 // repos of the current board first, then the ones GitHub says we can push to (fetched once, best effort)
 function repoChoices() {
   if (S.repoList === undefined || S.repoList === null) { S.repoList = []; api('/api/github/repos').then(r => { S.repoList = r; }).catch(() => {}); }
-  const own = [...new Set([...S.tickets.values()].map(t => t.repo))].sort();
-  return [...own, ...S.repoList.filter(r => !own.includes(r))];
+  const main = S.settings?.repository ? [S.settings.repository] : [];
+  const own = [...new Set([...(S.project?.repos || []), ...[...S.tickets.values()].map(t => t.repo)])].filter(r => !main.includes(r)).sort();
+  const first = [...main, ...own];
+  return [...first, ...S.repoList.filter(r => !first.includes(r))];
 }
 
 // ───────── PROJECTS (switcher, like GitHub Desktop)
@@ -832,7 +855,7 @@ function goSettings(tab) {
 async function switchProject(key) {
   const r = await act(() => api('/api/projects/switch', { method: 'POST', body: { key } }));
   if (!r) return;
-  S.draft = null; S.filter.repo = ''; S.repoList = null;
+  S.draft = null; S.filter.repo = ''; S.repoList = null; S.planRepo = null;
   await load();
   toast(`Switched to ${activeProject()?.name || key} — engine paused`, 'ok');
 }
@@ -1192,11 +1215,12 @@ function viewSettings() {
         h('div', { class: 'grid2' },
           inp('col_trigger', 'Trigger column', s.source !== 'project' ? 'Name shown for queued tickets (board mirror column)' : 'Cards moved here get picked up'),
           inp('col_in_progress', 'In progress', ''), inp('col_review', 'In review', ''), inp('col_done', 'Done', ''))),
-      section('Repository', 'Where agents work for this project.',
+      section(s.source === 'project' ? 'Repository' : 'Git', s.source === 'project' ? 'The GitHub repository coupled to this project: new tickets and the planner target it, and it is linked to the project on GitHub.' : 'Branches and local sources for the watched repositories.',
+        s.source === 'project' ? repoLinker(s) : null,
         inp('base_branch', 'Base branch', 'Empty = repository default branch'),
         h('label', { class: 'f' }, h('span', {}, 'Local repository paths (optional)'),
           h('textarea', { rows: 3, oninput: e => s.repo_paths = e.target.value, placeholder: 'owner/repo=/Users/you/dev/repo' }, s.repo_paths || ''),
-          h('small', {}, 'One per line. Otherwise Maestro clones into its data dir. Each ticket always gets its own git worktree + branch.'))),
+          h('small', {}, 'One per line. Used only as a source to clone from (never modified). Every ticket gets its own clone in .maestro_workspaces/ so agents never step on each other; merge conflicts are checked before review and sent back to the agent.'))),
       cur && S.projects.length > 1 ? h('div', { class: 'card sec danger' }, h('div', { class: 'sec-head' }, h('h3', {}, 'Switch project'), h('p', {}, 'To remove a project, switch to another one first.')),
         h('div', { class: 'sec-body' }, h('button', { class: 'btn danger sm', type: 'button', style: 'margin-bottom:14px', onclick: async () => {
           const other = S.projects.find(p => p.key !== cur.key);

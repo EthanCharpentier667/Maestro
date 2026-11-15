@@ -5,7 +5,7 @@ Maestro turns GitHub issues into pull requests with a team of AI agents.
 Point it at one or more repositories (or at a GitHub Project board), label an issue `maestro` (or move a card into
 the trigger column of the board) and an orchestrator agent triages it: it either assigns the ticket to a
 specialist (engine, gameplay, game design, devops...) or to a cell (a group of agents), splits it into
-sub-tickets with dependencies, or asks a clarifying question. Each specialist works in its own git worktree using Claude Code on your machine, Maestro
+sub-tickets with dependencies, or asks a clarifying question. Each specialist works in its own clone of the repository (in a hidden `.maestro_workspaces/` folder) using Claude Code on your machine, Maestro
 pushes the branch and opens a pull request, a reviewer agent checks it (and sends it back for fixes if needed),
 and the issue's `maestro:*` status labels (or the board columns) are kept in sync along the way.
 
@@ -46,7 +46,8 @@ override the Settings page and are never written to the database.
 | `MAESTRO_CLAUDE_OAUTH_TOKEN` | | Token from `claude setup-token` (also reads `CLAUDE_CODE_OAUTH_TOKEN`). |
 | `MAESTRO_ANTHROPIC_API_KEY` | | Anthropic API key (also reads `ANTHROPIC_API_KEY`). |
 | `MAESTRO_ADDR` | `127.0.0.1:7878` | Listen address. Keep it on localhost, the UI has no authentication. |
-| `MAESTRO_DATA` | `./maestro-data` | Database, agents, skills, clones, worktrees. |
+| `MAESTRO_DATA` | `./maestro-data` | Database, agents, skills, mirrors, workspaces. |
+| `MAESTRO_WORKSPACES` | `$MAESTRO_DATA/.maestro_workspaces` | One clone per ticket (agent workspaces). |
 | `MAESTRO_GITHUB_API` | `https://api.github.com` | For GitHub Enterprise, e.g. `https://ghe.example.com/api/v3`. |
 | `MAESTRO_GIT_BASE` | `https://github.com` | Git host (GitHub Enterprise). |
 | `RUST_LOG` | `maestro=info` | Log level. |
@@ -68,11 +69,13 @@ Everything is configured from the Settings page.
      `maestro:in-progress`, `maestro:in-review`, `maestro:done` (created on the repositories for you). Optionally,
      **mirror** to a GitHub Project board: issues are added to it and its Status column follows the labels.
    - **GitHub Project board**: owner and number (`github.com/users/<owner>/projects/<number>`), the status field
-     (`Status`) and the column names; cards moved to the trigger column (`Todo`) are picked up.
+     (`Status`) and the column names; cards moved to the trigger column (`Todo`) are picked up. Link the project's
+     repository in Settings → Project (picked automatically when the board has exactly one linked repository).
    "Test connection" checks the repositories (push access) and the board columns.
 4. **Execution**: number of parallel agents, attempts per ticket, review rounds, auto-merge, always-triage.
-5. **Git**: base branch, and optional local paths (`owner/repo=/path/to/repo`, one per line). Without a path,
-   Maestro clones the repository into its data directory.
+5. **Git**: base branch, and optional local paths (`owner/repo=/path/to/repo`, one per line). A local path is only
+   used as a source to clone from (it is never checked out or modified). Without one, Maestro keeps a bare mirror
+   in its data directory. Every ticket gets its own clone in `.maestro_workspaces/`.
 
 **Several projects**: the switcher at the top of the sidebar (like GitHub Desktop) lists your saved projects.
 "Add project…" lists the repositories your token can push to (pick several, the first is the primary) or the GitHub
@@ -85,7 +88,7 @@ Then click "Start engine".
 ## How it works
 
 ```
-repo issues / Project board --(polling sync)--> local tickets --> state machine --> Claude Code (one worktree/branch per ticket)
+repo issues / Project board --(polling sync)--> local tickets --> state machine --> Claude Code (one clone/branch per ticket)
       ^                                                                       |
       +-------- status labels / columns, comments, pull requests, merges <---+
 ```
@@ -103,13 +106,32 @@ ready -> running -> reviewing <-> running -> awaiting_merge -> done
 - **blocked**: waiting for dependencies to reach `done`. Dependencies are parsed from issue bodies
   (`Depends on #12`, `Blocked by #3`, `Requires owner/repo#5`) and can be edited in the UI.
 - **split**: becomes `done` once all of its sub-tickets are done.
-- **running**: the agent works on `maestro/<number>-<title>` in an isolated worktree and commits.
+- **running**: the agent works on `maestro/<number>-<title>` in its own clone and commits.
   Maestro pushes the branch and opens a PR that closes the issue.
-- **reviewing**: the reviewer (read-only) approves or sends feedback; the worker fixes it on the same branch.
+- **reviewing**: Maestro fetches the latest base and checks that the branch still merges cleanly. The reviewer
+  (read-only) is told about any conflict; a conflicting branch is never approved. Feedback (and conflicts) go back to
+  the worker, which fixes them on the same branch (`git merge refs/maestro/base/<base>`, resolve, commit).
 - **awaiting_merge**: merge on GitHub, with the "Merge PR" button, or enable auto-merge. A merged PR or closed issue moves the ticket to `done`.
+  If GitHub reports that the PR now conflicts with the base (another PR landed), the ticket goes back to the agent.
+  Conflict fixes count as review rounds.
 - **needs_human**: the agent failed, produced no changes, or the orchestrator needs an answer. Use "Retriage" or "Retry agent".
 
 The state machine page is generated from the same transition table the engine enforces (`src/model.rs`).
+
+### Workspaces
+
+Agents never share a working tree. Every ticket gets a full, independent clone:
+
+```
+maestro-data/
+  mirrors/<owner>__<repo>.git          bare mirror (only without a local path)
+  .maestro_workspaces/<owner>__<repo>/
+    _base/                             read-only snapshot of the base branch (orchestrator, planner)
+    <issue number>/                    the ticket's clone, on its maestro/... branch
+```
+
+Clones are made locally (objects are hard-linked, so it is fast) and fetch/push straight to GitHub. Your own
+checkout, its branches and its index are never touched. A ticket's clone is deleted when it is done.
 
 ### Agents and skills
 
@@ -246,7 +268,7 @@ src/
   github.rs    REST (repositories, issues, labels, comments, pull requests) and Projects V2 GraphQL
   projects.rs  Maestro projects: switching, repo/board setup, labels
   claude.rs    runs `claude -p --output-format stream-json`, parses events, cancellation
-  git.rs       clones, worktrees, push
+  git.rs       per-ticket clones (.maestro_workspaces), conflict check, push
   engine.rs    sync, scheduler, triage, worker, review, planner
   api.rs       HTTP API, SSE, embedded UI
   mcp.rs       MCP server (ticket tools, assistant admin tools)
@@ -276,7 +298,8 @@ MAESTRO_GITHUB_API=http://127.0.0.1:8787 MAESTRO_GIT_BASE=file:///tmp/mtest/remo
 
 In Settings, set the Claude binary to `tests/fake_claude.sh` and any token, then add the repository `me/game` (repo
 mode) or the board owner `me`, number `1` (project mode). The fake CLI also answers Assistant messages by calling
-the admin tools ("create repo" in the message creates a repository and a mirror board).
+the admin tools ("create repo" in the message creates a repository and a mirror board). Run Maestro with
+`FAKE_CONFLICT=1` to exercise the merge-conflict loop on "Main menu".
 
 ## License
 
