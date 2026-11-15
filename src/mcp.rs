@@ -68,7 +68,8 @@ fn ticket_tools() -> Value {
           "title": {"type": "string"}, "body": {"type": "string", "description": "markdown, with acceptance criteria"},
           "assignee": {"type": "string", "description": "agent or cell name (optional, the orchestrator decides otherwise)"},
           "helpers": {"type": "array", "items": {"type": "string"}},
-          "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "issue numbers that must be done first"},
+          "depends_on": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "tickets that must be done first: issue numbers in `repo`, or \"owner/repo#n\" for another repository (e.g. the engine gap a game ticket waits for)"},
+          "related": {"type": "string", "description": "\"owner/repo#n\" of the ticket this one comes from (default: the ticket you are working on). When this ticket is done in another repository, Maestro makes that side adopt it."},
           "start": {"type": "boolean", "description": "queue it right away (trigger label / column). Default: true outside a ticket run"},
           "repo": repo}, "required": ["title", "body"]}},
       {"name": "comment_ticket", "description": "Post a comment on a ticket's GitHub issue.",
@@ -92,6 +93,17 @@ struct Caller {
     agent: String,
     /// assistant scope: admin tools enabled
     assistant: bool,
+}
+
+/// A ticket reference: an issue number in `repo`, or "#n" / "owner/repo#n".
+fn find_ref(app: &App, c: &Caller, v: &Value, repo: &str) -> Result<Ticket> {
+    if let Some(n) = v.as_i64() {
+        return find(app, c, &json!({"number": n, "repo": repo}));
+    }
+    let s = v.as_str().unwrap_or("").trim();
+    let (r, n) = s.rsplit_once('#').ok_or_else(|| anyhow!("bad ticket reference `{s}` (use 12, \"#12\" or \"owner/repo#12\")"))?;
+    let n: i64 = n.parse().map_err(|_| anyhow!("bad ticket reference `{s}`"))?;
+    find(app, c, &json!({"number": n, "repo": if r.is_empty() { repo } else { r }}))
 }
 
 fn find(app: &App, c: &Caller, args: &Value) -> Result<Ticket> {
@@ -146,10 +158,14 @@ async fn call(app: &AppRef, c: &Caller, name: &str, args: &Value) -> Result<Valu
             let repo = args["repo"].as_str().filter(|r| !r.is_empty()).map(String::from).or_else(|| c.ticket.as_ref().map(|t| t.repo.clone())).or_else(|| app.db.settings().default_repo());
             let repo = repo.ok_or_else(|| anyhow!("`repo` is required"))?;
             let mut deps = vec![];
-            for n in args["depends_on"].as_array().cloned().unwrap_or_default() {
-                let t = find(app, c, &json!({"number": n, "repo": repo}))?;
-                deps.push(t.id);
+            for d in args["depends_on"].as_array().cloned().unwrap_or_default() {
+                deps.push(find_ref(app, c, &d, &repo)?.id);
             }
+            // the ticket this one comes from: the current ticket, or `related` (assistant scope)
+            let related = match args.get("related").filter(|v| !v.is_null()) {
+                Some(r) => Some(find_ref(app, c, r, &repo)?.id),
+                None => c.ticket.as_ref().map(|t| t.id),
+            };
             let gh = app.github().await?;
             let s = app.db.settings();
             let created_by = match &c.ticket {
@@ -163,7 +179,7 @@ async fn call(app: &AppRef, c: &Caller, name: &str, args: &Value) -> Result<Valu
                 assignee: args["assignee"].as_str().map(String::from),
                 helpers: args["helpers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                 deps,
-                related: c.ticket.as_ref().map(|t| t.id),
+                related,
                 start: args["start"].as_bool().unwrap_or(c.ticket.is_none() || s.mcp_auto_queue),
                 created_by,
             })

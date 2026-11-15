@@ -210,6 +210,15 @@ The default `engine-luau-update` watches the engine's Luau-facing surface (manua
 `src/aylo/scripting`, plugin `*Calls.*` and `*Forms.luau`, example games) and asks `gamedev` to bring the game up to
 date: fix breaking changes, and replace workarounds (e.g. a `ctx.call` that became a setup form) with the new API.
 
+### Cross-repository follow-up
+
+A ticket created while working on a ticket of another repository (typically an engine gap raised by the game) carries
+`Related to owner/game#n`. Dependencies are cross-repository too (`Blocked by owner/engine#81` in a body, or
+`depends_on: ["owner/engine#81"]` through MCP) and count as soon as the ticket is created. When such a ticket is done
+(not closed as not planned) and no open ticket depends on it, Maestro does not let it drop: the origin ticket is
+commented if it has not run yet, sent back to its agent if it needs a human, or, if it is already done or past coding,
+an `[Engine] Adopt ...` ticket is opened on its repository for the same agent.
+
 ### Tickets and the MCP server
 
 Maestro talks to GitHub directly (REST for repositories, issues, labels and pull requests; GraphQL for boards). From the UI you can

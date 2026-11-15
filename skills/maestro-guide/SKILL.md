@@ -87,6 +87,13 @@ changes go to that ticket as comments while it has not started; an agent that ch
 Default: `engine-luau-update` (engine Luau API changed -> `gamedev` updates the game). To react to something new
 ("when X changes, have Y do Z"), write a trigger rather than asking an agent to remember.
 
+**Cross-repo follow-up.** A ticket created while working on a ticket of another repo (an engine gap raised by the game)
+carries `Related to owner/game#n`. Dependencies can be cross-repo (`depends_on: ["owner/engine#81"]`, or
+`Blocked by owner/engine#81` in the body) and count as soon as the ticket exists. When such a ticket is done and no open
+ticket depends on it, Maestro comments the origin (not run yet), sends it back to its agent (needs_human), or opens an
+`[Engine] Adopt ...` ticket on the origin repo (origin done or past coding). From the Assistant, pass `related` to
+`create_ticket` so the link exists.
+
 ## 5. Tools agents get (MCP `maestro`)
 
 Workers: `list_tickets`, `get_ticket`, `list_agents`, `create_ticket` (max 10 per ticket run; queued only if

@@ -30,6 +30,9 @@ available. A true non-goal needs a conversation, not a ticket: explain the sanct
 
 - `repo`: the **engine** repository (pass it explicitly; the default is the repo of your current ticket).
 - `assignee`: `engine`. Add `depends_on` only for real ordering.
+- Maestro links the gap to the ticket you are working on ("Related to owner/game#n" in its footer; from the Assistant,
+  pass `related: "owner/game#n"`). When the gap is done and no game ticket depends on it, Maestro sends your ticket
+  back to you, or opens an "[Engine] Adopt ..." ticket on the game for your agent. Do not remove that footer.
 - Title: `[Area] <summary>` with Area one of ECS, Luau, Scripting, Network, Physics, Vulkan, Audio, UI, Engine, Docs
   (e.g. `[Physics] expose raycast filters to scripts`).
 - Body, following the engine's feature template:
@@ -60,10 +63,12 @@ engine.ecs.system("game.Aim", { phase = "FixedUpdate", calls = { "aylo.physics.r
 
 ## 4. Keep working
 
+- If game work must wait for the gap, create that game ticket now with `depends_on: ["owner/engine#n"]` (cross-repo
+  references work): it starts by itself when the gap is done.
 - Block your own ticket only if nothing useful can be delivered. Prefer delivering the parts that do not need the gap
   and say clearly in your summary what is blocked and by which ticket number.
 - Do **not** ship a hack that fakes the engine feature (parsing files by hand, polling hacks, a workaround that will
   fight the real API later). A temporary stand-in is acceptable only if isolated in one module with a comment
   `-- TODO(engine #n): replace with <call>` and mentioned in the summary.
-- When the engine ticket lands, the engine agent notifies you (`notify-game-on-engine-update`) and you adopt it
-  (`engine-update-watch`).
+- When the engine ticket lands, Maestro wakes the game side (see above), the engine agent may notify you
+  (`notify-game-on-engine-update`), and you adopt it (`engine-update-watch`).

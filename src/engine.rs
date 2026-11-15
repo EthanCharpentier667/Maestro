@@ -37,6 +37,18 @@ fn dep_refs(body: &str, default_repo: &str) -> Vec<(String, i64)> {
     out
 }
 
+/// "Related to [owner/repo]#n" (footer Maestro writes on tickets created while working on another one).
+fn related_ref(body: &str, default_repo: &str) -> Option<(String, i64)> {
+    let re = regex::Regex::new(r"(?im)^\s*related to\s+([\w.-]+/[\w.-]+)?#(\d+)").unwrap();
+    let c = re.captures(body)?;
+    Some((c.get(1).map(|x| x.as_str().to_string()).unwrap_or_else(|| default_repo.to_string()), c[2].parse().ok()?))
+}
+
+/// `owner/repo#n` when `repo` differs from `from_repo`, else `#n`.
+fn ticket_ref(repo: &str, number: i64, from_repo: &str) -> String {
+    if repo.eq_ignore_ascii_case(from_repo) { format!("#{number}") } else { format!("{repo}#{number}") }
+}
+
 fn parent_ref(body: &str) -> Option<i64> {
     let re = regex::Regex::new(r"(?i)part of #(\d+)").unwrap();
     re.captures(body).and_then(|c| c[1].parse().ok())
@@ -308,11 +320,129 @@ pub async fn sync_once(app: &AppRef) -> Result<usize> {
             check_awaiting(app, &gh, &t).await;
         }
     }
+    follow_up_done(app, &gh).await;
     crate::triggers::run(app, &gh).await;
     let _ = fresh;
     *app.last_sync.lock() = Some((crate::db::now(), None));
     app.wake.notify_one();
     Ok(n)
+}
+
+/// A ticket raised from a ticket of another repository (typically an engine gap raised by the
+/// game: footer "Related to owner/game#n") is done. Tickets that declared it as a dependency are
+/// woken by the dependency itself; when nobody waits on it, the origin side must still adopt it:
+///  - origin still waiting for work (backlog/triage/ready/blocked/paused): a comment it reads on its run;
+///  - origin in needs_human: back to its agent with the news as feedback;
+///  - origin done or already past coding (running/reviewing/awaiting merge): a new ticket on the
+///    origin repository, for the origin's agent, to adopt the change and drop the workaround.
+/// Each done ticket is handled once (`followup:<id>` in meta); tickets done before this existed are skipped.
+async fn follow_up_done(app: &App, gh: &Github) {
+    let since = match app.db.meta("followups_since") {
+        Some(s) => s,
+        None => {
+            app.db.set_meta("followups_since", &crate::db::now());
+            return;
+        }
+    };
+    let tickets = app.db.tickets();
+    for t in tickets.iter().filter(|t| t.state == State::Done) {
+        let key = format!("followup:{}", t.id);
+        if app.db.meta(&key).is_some() {
+            continue;
+        }
+        let done_at = app.db.transitions(t.id).iter().rev().find(|x| x["to"] == State::Done.as_str()).and_then(|x| x["ts"].as_str().map(String::from));
+        if done_at.as_deref().map(|d| d < since.as_str()).unwrap_or(true) {
+            app.db.set_meta(&key, "before");
+            continue;
+        }
+        let Some(origin) = related_ref(&t.body, &t.repo).and_then(|(r, n)| app.db.ticket_by_number(&r, n)).filter(|o| !o.repo.eq_ignore_ascii_case(&t.repo)) else {
+            app.db.set_meta(&key, "no-origin");
+            continue;
+        };
+        if tickets.iter().any(|x| x.state != State::Done && x.deps.contains(&t.id)) {
+            app.db.set_meta(&key, "has-dependents");
+            continue;
+        }
+        match gh.issue_state_reason(&t.repo, t.number).await {
+            Ok(r) if r == "not_planned" => {
+                app.db.set_meta(&key, "not-planned");
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("#{}: state reason: {e:#}", t.number);
+                continue; // retry next sync
+            }
+        }
+        let gap = format!("{}#{} {}", t.repo, t.number, t.title);
+        let r = match origin.state {
+            State::Backlog | State::Triage | State::Ready | State::Blocked | State::Paused | State::Split => gh
+                .comment(&origin.repo, origin.number, &format!("🔔 **Maestro** — {gap} is done ({}). Use it instead of any workaround when you work on this ticket.", t.url))
+                .await
+                .map(|_| "commented"),
+            State::NeedsHuman => {
+                let fb = format!("{gap} is done ({}): it may be what this ticket was waiting for. Finish the ticket with it, and replace any workaround or `TODO(engine #{})`.\n\n{}", t.url, t.number, clip(&t.body, 3000));
+                let _ = app.db.set_field(origin.id, "feedback", &fb);
+                app.transition(origin.id, State::Ready, &format!("{gap} done, back to the agent"));
+                gh_comment(app, gh, &origin, &format!("🔔 **Maestro** — {gap} is done, sending this ticket back to `{}`.", origin.agent.as_deref().unwrap_or("the agent"))).await;
+                Ok("resumed")
+            }
+            State::Done | State::Running | State::Reviewing | State::AwaitingMerge => {
+                let body = format!(
+                    "{gap} is done ({}). It was raised from {} ({}), which shipped a workaround or without the feature.\n\n\
+                     ## What to do\n\
+                     - Adopt the new engine capability in the game where {} needed it.\n\
+                     - Remove the workaround: look for `TODO(engine #{})` and the code described below.\n\
+                     - Update tests and docs that described the limitation.\n\n\
+                     ## Acceptance criteria\n\
+                     - The game uses the new capability; no workaround for it remains.\n\
+                     - The game builds and passes its tests.\n\n\
+                     ## The engine ticket\n{}",
+                    t.url,
+                    ticket_ref(&origin.repo, origin.number, &t.repo),
+                    origin.title,
+                    ticket_ref(&origin.repo, origin.number, &origin.repo),
+                    t.number,
+                    clip(&t.body, 4000)
+                );
+                create_one(
+                    app,
+                    gh,
+                    NewTicket {
+                        repo: origin.repo.clone(),
+                        title: format!("[Engine] Adopt {} (#{})", t.title.trim_start_matches("[Engine gap]").trim(), t.number),
+                        body,
+                        assignee: origin.agent.clone(),
+                        helpers: vec![],
+                        deps: if origin.state == State::Done { vec![] } else { vec![origin.id] },
+                        related: Some(origin.id),
+                        start: true,
+                        created_by: format!("Maestro when {gap} was done"),
+                    },
+                )
+                .await
+                .map(|n| {
+                    app.notice("info", format!("{gap} done → adoption ticket {}#{} for {}", n.repo, n.number, origin.agent.as_deref().unwrap_or("triage")));
+                    "adoption-ticket"
+                })
+            }
+        };
+        match r {
+            Ok(what) => app.db.set_meta(&key, what),
+            Err(e) => app.notice("warn", format!("{gap}: follow-up on {}#{} failed: {e:#}", origin.repo, origin.number)),
+        }
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    format!("{}…", &s[..i])
 }
 
 pub async fn sync_loop(app: AppRef) {
@@ -686,10 +816,10 @@ pub async fn create_one(app: &App, gh: &Github, n: NewTicket) -> Result<Ticket> 
     let mut body = n.body.clone();
     let mut footer = vec![];
     if let Some(r) = n.related.and_then(|r| app.db.ticket(r)) {
-        footer.push(format!("Related to #{}", r.number));
+        footer.push(format!("Related to {}", ticket_ref(&r.repo, r.number, &n.repo)));
     }
     if !deps.is_empty() {
-        footer.push(format!("Depends on {}", deps.iter().map(|d| if d.repo == n.repo { format!("#{}", d.number) } else { format!("{}#{}", d.repo, d.number) }).collect::<Vec<_>>().join(", ")));
+        footer.push(format!("Depends on {}", deps.iter().map(|d| ticket_ref(&d.repo, d.number, &n.repo)).collect::<Vec<_>>().join(", ")));
     }
     footer.push(format!("_Created by {} via Maestro_", n.created_by));
     body.push_str("\n\n---\n");
@@ -704,7 +834,17 @@ pub async fn create_one(app: &App, gh: &Github, n: NewTicket) -> Result<Ticket> 
         app.db.set_field(t.id, "agent", a)?;
     }
     app.db.set_field(t.id, "helpers", serde_json::to_string(&valid_helpers(app, &json!(n.helpers)))?)?;
-    app.db.set_deps(t.id, &n.deps)?;
+    // dependencies written in the body ("Blocked by owner/repo#n", ...) count right away,
+    // not only from the next sync: the ticket must not start before them
+    let mut all_deps = n.deps.clone();
+    for (repo, num) in dep_refs(&n.body, &n.repo) {
+        if let Some(d) = app.db.ticket_by_number(&repo, num) {
+            if d.id != t.id && !all_deps.contains(&d.id) {
+                all_deps.push(d.id);
+            }
+        }
+    }
+    app.db.set_deps(t.id, &all_deps)?;
     if n.start {
         app.transition(t.id, State::Triage, &format!("created by {}", n.created_by));
     } else {
@@ -1334,6 +1474,16 @@ fn cancel_runs(app: &App, ticket: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cross_repo_refs() {
+        let b = "Blocked by EthanCharpentier667/Aylo-Engine#81\n\n---\nRelated to me/game#5\n_Created by x_";
+        assert_eq!(dep_refs(b, "me/game"), vec![("EthanCharpentier667/Aylo-Engine".into(), 81)]);
+        assert_eq!(related_ref(b, "me/engine"), Some(("me/game".into(), 5)));
+        assert_eq!(related_ref("Related to #7", "me/engine"), Some(("me/engine".into(), 7)));
+        assert_eq!(related_ref("nothing here", "me/engine"), None);
+        assert_eq!(ticket_ref("me/game", 5, "me/engine"), "me/game#5");
+        assert_eq!(ticket_ref("Me/Game", 5, "me/game"), "#5");
+    }
     #[test]
     fn ci_feedback_lists_failed_jobs() {
         let jobs = vec![CiJob { name: "build".into(), conclusion: "failure".into(), url: "http://x/runs/1".into(), output: "error: dash.luau:12".into() }];

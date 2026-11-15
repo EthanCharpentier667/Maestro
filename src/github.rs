@@ -553,6 +553,12 @@ impl Github {
         Ok(text)
     }
 
+    /// Why an issue was closed: "completed" | "not_planned" | "" (open, or unknown).
+    pub async fn issue_state_reason(&self, repo: &str, number: i64) -> Result<String> {
+        let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/issues/{number}"), None).await?;
+        Ok(v["state_reason"].as_str().unwrap_or("").to_string())
+    }
+
     /// Head commit sha of a branch.
     pub async fn branch_head(&self, repo: &str, branch: &str) -> Result<String> {
         let v = self.rest(reqwest::Method::GET, &format!("/repos/{repo}/commits/{branch}"), None).await?;
